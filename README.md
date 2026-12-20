@@ -1,88 +1,118 @@
 # QR Side-Channel File Transfer
 
-電腦端把檔案切成一連串 QR code 循環播放，手機用網頁相機掃描、組回原檔。全程只走「螢幕 → 鏡頭」這個光學通道，兩邊不需要網路連線，也不用接線。
+Send a file from a computer to a phone using only the screen and the camera. The computer shows a continuous stream of QR codes; a web page on the phone scans them and rebuilds the file. The two devices need no network connection and no cable.
 
 ```
-┌──────────── 電腦（傳送端）────────────┐        ┌────────── 手機（接收端）──────────┐
-│ qrsend.py                              │        │ index.html（瀏覽器）               │
-│  檔案 → zlib → 切塊 → 封包+CRC32       │  螢幕  │  相機 → 解 QR → Base45 → 驗 CRC    │
-│      → Base45 → QR (alphanumeric)      │ ─────▶ │  → 依編號組合 → 解壓 → 驗檔案 CRC  │
-│      → tkinter 循環播放                │  鏡頭  │  → 儲存 / 分享                     │
-└────────────────────────────────────────┘        └────────────────────────────────────┘
+┌──────────────── Computer (sender) ─────────────────┐        ┌──────────── Phone (receiver) ─────────────┐
+│ qrsend.py                                           │        │ index.html (web browser)                  │
+│  file → zlib → K blocks → LT fountain code          │ screen │  camera → QR decode → Base45 → CRC check  │
+│       → packet + CRC32 → Base45 → QR (alphanumeric) │ ─────▶ │  → LT peeling decoder → inflate           │
+│       → tkinter window or browser page              │ camera │  → file CRC32 check → save / share        │
+└─────────────────────────────────────────────────────┘        └───────────────────────────────────────────┘
 ```
 
-| 檔案 | 說明 |
+| File | Description |
 |---|---|
-| `qrsend.py` | 傳送端。只用 Python 標準函式庫和 tkinter，QR 編碼器是自己寫的，不用 `pip install` |
-| `index.html` | 接收端。單一 HTML 檔，內含 jsQR（Apache-2.0），不需要裝 App |
+| `qrsend.py` | Sender. Python standard library and tkinter only, including a pure-Python QR encoder; nothing to `pip install` |
+| `index.html` | Receiver. A single HTML file with jsQR (Apache-2.0) bundled; no app to install |
 
-## 傳送端
+## Sender
 
 ```bash
-python3 qrsend.py 檔案.zip                  # 預設 QR v20-M、每秒 5 張
-python3 qrsend.py 檔案.zip -v 25 -e L -f 8  # 較密、較快（要手機跟得上）
-python3 qrsend.py 檔案.zip --browser        # 改用瀏覽器播放（不需要 Tk）
-python3 qrsend.py 檔案.zip --export out/    # 不開視窗，把每張輸出成 PNG
+python3 qrsend.py file.zip                   # defaults: QR version 20, ECC level M, 5 frames/s
+python3 qrsend.py file.zip -v 25 -e L -f 8   # denser and faster (the phone must keep up)
+python3 qrsend.py file.zip --browser         # play in a web browser instead of tkinter
+python3 qrsend.py file.zip --export out/     # write the frames as PNG files, no window
 ```
 
-| 參數 | 預設 | 說明 |
+| Option | Default | Description |
 |---|---|---|
-| `-v` | 20 | QR 版本 1–40。越大每張資料越多，但模組越細、越難對焦 |
-| `-e` | M | 糾錯等級 L/M/Q/H。L 容量最大，H 最耐反光、模糊 |
-| `-f` | 5 | 每秒幾張 |
-| `-s` | 自動 | 每個模組幾個像素 |
-| `--no-compress` | | 不先壓縮（瀏覽器沒有 `DecompressionStream` 時用，例如 iOS 16.4 以前） |
+| `-v` | 20 | QR version 1–40. Higher versions carry more data per frame but have smaller modules that are harder to focus on |
+| `-e` | M | Error correction level L/M/Q/H. L holds the most data; H tolerates the most glare and blur |
+| `-f` | 5 | Frames per second |
+| `-s` | auto | Pixels per QR module |
+| `--repair` | 1.0 | Browser and PNG modes only: number of fountain-coded frames, as a multiple of K. The tkinter window generates them endlessly |
+| `--no-compress` | | Skip zlib compression (for browsers without `DecompressionStream`, such as iOS Safari before 16.4) |
+| `--browser [HTML]` | | Generate an HTML player and open it in the default browser |
+| `--tk` | | Force the tkinter window, skipping the Tk check |
 
-視窗快捷鍵：`空白` 暫停、`←/→` 逐張、`↑/↓` 調速、`+/-` 縮放、`F` 全螢幕、`Esc` 離開。
+Window keys: `Space` pause, `←/→` step, `↑/↓` speed, `+/-` zoom, `F` fullscreen, `Esc` quit. The browser player uses the same keys.
 
-**只重播缺少的張數**：手機頁面會列出缺少的編號（例如 `12,40-43`），把它輸入視窗下方「只播放」欄位按 Enter，就只循環播放這幾張。按「全部」恢復播放全部。
+### Requirements
 
-需求：Python 3.6+。有兩種播放方式：
+Python 3.6 or later. There are two ways to play the stream:
 
-- **tkinter 視窗**（預設）：Windows 和 macOS 的 python.org 安裝版已內建 Tk；Linux 可能要 `apt install python3-tk`。
-- **瀏覽器**（`--browser`）：產生一個 HTML 播放頁並自動用瀏覽器開啟，操作方式和視窗版相同，完全不需要 Tk。
+- **tkinter window** (default). The python.org installers for Windows and macOS include Tk. On Linux you may need `apt install python3-tk`.
+- **Web browser** (`--browser`). Writes a standalone HTML player and opens it. No Tk needed.
 
-沒有 tkinter，或是 macOS 內建的 `/usr/bin/python3`（附的是已停止維護的 Tk 8.5，視窗會一片空白）時，會自動改用瀏覽器播放。加 `--tk` 可以強制使用視窗版。
+The sender switches to the browser player automatically when tkinter is missing, or when it runs on macOS's bundled `/usr/bin/python3`. That Python ships the deprecated Tk 8.5, which draws blank windows on current macOS.
 
-## 接收端
+## Receiver
 
-瀏覽器只有在 **HTTPS**（或 localhost）頁面上才允許使用相機，所以 `index.html` 要放在 HTTPS 網址上，例如：
+Browsers allow camera access only on **HTTPS** pages (or localhost), so `index.html` must be served from an HTTPS URL. Options:
 
-- **GitHub Pages**：把 `index.html` 推到 repo，開啟 Pages（免費）
-- Netlify Drop、Cloudflare Pages 等任何靜態網站服務（拖曳上傳即可）
-- 公司內部的 HTTPS 伺服器
+- **GitHub Pages**: push `index.html` to a repository and enable Pages (free)
+- Netlify Drop, Cloudflare Pages or any other static hosting
+- An internal HTTPS server
 
-手機開啟網址 → 按「開始掃描」→ 允許相機 → 對準螢幕。收齊後按「儲存檔案」或「分享…」（iOS 可以存到「檔案」App）。
+On the phone: open the URL, tap 「開始掃描」 (Start scanning), allow camera access and point the camera at the screen. When the file is complete, tap 「儲存檔案」 (Save) or 「分享…」 (Share). On iOS, Share can save to the Files app.
 
-- Android Chrome 會使用內建的 `BarcodeDetector`（很快）；iOS Safari 和其他瀏覽器會改用 jsQR
-- 進度格子：綠色是已收到；框線閃綠代表收到新的一張，閃藍代表重複的
-- 同一個檔案用相同參數重新開傳送端，只要手機頁面沒關，進度都會保留（session ID 由內容決定）
+- Android Chrome uses the browser's built-in `BarcodeDetector` (fast). iOS Safari and other browsers fall back to jsQR.
+- Progress bar: bright green is solved blocks, dark green is distinct frames received. With a fountain code the solved count often jumps to 100% at the very end.
+- The grid shows one cell per source block; green means solved.
+- If the sender is restarted with the same file and options, the phone keeps its progress as long as the page stays open, because the session ID is derived from the content.
 
-## 傳輸格式
+## How the fountain code works
 
-每張 QR 是一個二進位封包經過 Base45（RFC 9285）編碼的文字，使用 QR alphanumeric 模式：每 2 bytes 用 3 個字元表示，空間效率約 97%，比 Base64 + byte 模式（75%）高，而且各種解碼器都能讀出正確的文字。
+The (compressed) file is split into **K** blocks of equal size. Every data frame carries a 32-bit **seed**:
+
+- **seed < K**: the plain source block number `seed` (the systematic part). With good reception the phone is done after exactly K frames.
+- **seed ≥ K**: the XOR of *d* distinct blocks. The degree *d* follows a robust soliton distribution, and both *d* and the block numbers are derived from the seed with a PRNG.
+
+The sender plays the K source blocks first, then fountain-coded frames with new seeds. The tkinter window generates new seeds endlessly; the browser and PNG modes use a fixed set of `K × repair` coded frames and loop. The phone does not need any particular frame: any set of slightly more than K distinct frames is enough. A peeling decoder solves the blocks. Each frame is an equation of the form "XOR of these blocks = payload". Whenever an equation has one unknown block left, that block is solved and removed from every other equation, which can solve further blocks.
+
+The sender and the receiver must pick exactly the same blocks for every seed. So the PRNG (xorshift32 seeded through a murmur3 finalizer) uses only 32-bit integer operations, and the degree distribution uses only `+` and `/` on doubles, which are correctly rounded in both Python and JavaScript. The two robust soliton parameters that need `log()` are computed by the sender and sent in the meta frame.
+
+Measured in end-to-end tests with K = 64 (frames received until the file was complete):
+
+| Scenario | Frames needed |
+|---|---|
+| No loss | 1.00 × K |
+| 30% of frames missed | ~1.3–1.7 × K |
+| Phone starts late (fountain-coded frames only) | ~1.15–1.5 × K (lower for larger K) |
+
+Without a fountain code, the phone would have to wait for each missed frame to come around again in the next loop.
+
+## Packet format
+
+Each QR code holds a binary packet encoded as Base45 (RFC 9285) text in QR alphanumeric mode. Base45 maps every 2 bytes to 3 characters, which is about 97% space-efficient (Base64 in byte mode is 75%), and every QR decoder returns the text unchanged. All integers are big-endian.
 
 ```
-共同表頭  'Q'(0x51) | type(1) | session(4) | total(4)
-meta      blob_len(4) orig_len(4) file_crc32(4) flags(1) chunk(2) name_len(2) name(UTF-8)
-data      index(4) payload
-結尾      CRC32(4)      ← 整個封包的 CRC，錯誤或混到別的傳輸的封包會被丟棄
+Common header  'L'(0x4C) | type(1) | session(4) | K(4)
+meta (type 1)  blob_len(4) orig_len(4) file_crc32(4) flags(1) chunk(2)
+               lt_spike(4) lt_spike_weight(4) name_len(2) name(UTF-8)
+data (type 2)  seed(4) payload(chunk bytes)
+Trailer        CRC32(4) of the whole packet; corrupt packets and packets from another transfer are dropped
 ```
 
-meta 封包每 20 張插播一次。flags bit0 表示用 zlib 壓縮（只有能省 5% 以上才會壓縮）。
+A meta frame is sent before every 20 data frames. Flags bit 0 means zlib compression, which is used only when it saves at least 5%. `lt_spike_weight` is a 32-bit fixed-point fraction.
 
-## 傳輸速度參考
+## Throughput
 
-| 設定 | 每張資料 | 5 fps | 10 fps |
+| Setting | Bytes per frame | 5 fps | 10 fps |
 |---|---|---|---|
 | v15-L | 487 B | ~2.4 KB/s | ~4.8 KB/s |
-| v20-M（預設） | 628 B | ~3.1 KB/s | ~6.3 KB/s |
+| v20-M (default) | 628 B | ~3.1 KB/s | ~6.3 KB/s |
 | v25-L | 1,217 B | ~6.1 KB/s | ~12 KB/s |
 
-實際速度取決於手機解碼速度和對焦，通常要多跑一兩輪才能補齊漏掉的張數。適合幾 KB 到幾 MB 的檔案（例如設定檔、金鑰、文件、小型壓縮檔）。
+These are raw rates. Frame loss adds the fountain-code overhead shown above. Suitable for files from a few KB to a few MB, such as configuration files, keys, documents and small archives.
 
-## 調整建議
+## Tuning
 
-- 讀不到：降低 `-v`（例如 12–15）、改用 `-e Q`、把視窗放大，或調暗螢幕減少反光
-- 一直漏張：降低 `-f`，讓每張停久一點
-- 手機解碼很快（Android `BarcodeDetector`）：可以試 `-v 25 -f 10`
+- QR codes not detected: lower `-v` (for example 12–15), use `-e Q`, enlarge the window, or dim the screen to reduce glare.
+- Many frames missed: lower `-f` so that each frame stays on screen longer.
+- Fast phone decoding (Android `BarcodeDetector`): try `-v 25 -f 10`.
+
+## Security note
+
+The QR stream is not encrypted: any camera that can see the screen can rebuild the file. Encrypt sensitive files before sending them (for example with `age`, `gpg` or a password-protected archive). Use this tool only on systems where you are authorized to move data.

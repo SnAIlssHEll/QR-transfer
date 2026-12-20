@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-qrsend.py — 以「循環播放的 QR code」傳送檔案（光學 side channel）的傳送端
+qrsend.py - sender side of an optical (screen -> camera) file transfer.
 
-只用 Python 標準函式庫 + tkinter（Python 內建），不需要安裝任何套件。
-QR code 編碼器（Reed-Solomon、遮罩、格式資訊…）全部以純 Python 實作。
+The file is compressed, split into blocks, protected with a systematic LT
+fountain code and shown as an endless stream of QR codes. A phone running
+index.html decodes the stream and rebuilds the file. Because of the fountain
+code the phone does not need any particular frame: any set of slightly more
+than K distinct frames (K = number of blocks) is enough.
 
-用法：
-    python3 qrsend.py 檔案                 # 開視窗循環播放
-    python3 qrsend.py 檔案 -v 15 -e M -f 8 # 指定 QR 版本 / 糾錯等級 / 每秒張數
-    python3 qrsend.py 檔案 --browser       # 改用瀏覽器播放（Mac 內建 Python 的 Tk 壞掉時會自動使用）
-    python3 qrsend.py 檔案 --export out/   # 不開視窗，把每一張輸出成 PNG
+Only the Python standard library is used. The QR encoder (Reed-Solomon,
+masking, format/version information) is implemented here in pure Python.
+Playback uses tkinter, or a generated HTML page opened in a web browser.
 
-視窗快捷鍵：
-    空白鍵 暫停/繼續    ←/→ 上一張/下一張（暫停時）
-    ↑/↓ 加快/減慢       +/- 放大/縮小
-    F / F11 全螢幕      Esc 離開全螢幕 / 結束
+Usage:
+    python3 qrsend.py FILE                  # play in a tkinter window
+    python3 qrsend.py FILE -v 15 -e M -f 8  # QR version / ECC level / frames per second
+    python3 qrsend.py FILE --browser        # play in a web browser instead of tkinter
+    python3 qrsend.py FILE --export out/    # write frames as PNG files, no window
+
+Window keys:
+    Space  pause / resume       Left/Right  previous / next frame (pauses)
+    Up/Down  faster / slower    +/-  zoom in / out
+    F, F11  fullscreen          Esc  leave fullscreen / quit
 """
 
 import argparse
+import math
 import os
 import re
 import struct
@@ -28,7 +36,8 @@ import time
 import zlib
 
 # ===========================================================================
-# 1. 純 Python QR code 編碼器（只實作 alphanumeric 模式，夠用而且最省空間）
+# 1. Pure-Python QR code encoder (alphanumeric mode only: it is all we need
+#    and it is the densest mode for Base45 text)
 # ===========================================================================
 
 ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:"
@@ -37,14 +46,14 @@ _ALNUM_IDX = {c: i for i, c in enumerate(ALNUM)}
 ECL_NAMES = "LMQH"
 _ECL_FORMAT_BITS = (1, 0, 3, 2)
 
-# 每個區塊的 ECC codeword 數 [ecl][version]
+# ECC codewords per block, indexed [ecl][version]
 _ECC_PER_BLOCK = (
     (-1, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30),
     (-1, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28),
     (-1, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30),
     (-1, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30),
 )
-# 區塊數 [ecl][version]
+# Number of error correction blocks, indexed [ecl][version]
 _NUM_BLOCKS = (
     (-1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25),
     (-1, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49),
@@ -52,7 +61,7 @@ _NUM_BLOCKS = (
     (-1, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81),
 )
 
-# GF(256) 對數表，原始多項式 x^8+x^4+x^3+x^2+1 (0x11D)
+# GF(256) exp/log tables, primitive polynomial x^8+x^4+x^3+x^2+1 (0x11D)
 _EXP = [0] * 512
 _LOG = [0] * 256
 _x = 1
@@ -69,12 +78,12 @@ _GEN_LOG_CACHE = {}
 
 
 def _rs_generator_logs(degree):
-    """回傳 RS 生成多項式（去掉首項 1）各係數的 log 值。"""
+    """Logs of the Reed-Solomon generator polynomial coefficients (leading 1 dropped)."""
     cached = _GEN_LOG_CACHE.get(degree)
     if cached is not None:
         return cached
     g = [1]
-    for i in range(degree):  # g *= (x + α^i)
+    for i in range(degree):  # g *= (x + alpha^i)
         ng = [0] * (len(g) + 1)
         for j, c in enumerate(g):
             ng[j] ^= c
@@ -103,6 +112,7 @@ def _rs_remainder(data, degree):
 
 
 def _raw_modules(ver):
+    """Number of data modules (bits) available in a symbol of this version."""
     r = (16 * ver + 128) * ver + 64
     if ver >= 2:
         n = ver // 7 + 2
@@ -117,11 +127,12 @@ def data_codewords(ver, ecl):
 
 
 def _cc_bits(ver):
+    """Width of the character count field in alphanumeric mode."""
     return 9 if ver <= 9 else (11 if ver <= 26 else 13)
 
 
 def alnum_capacity(ver, ecl):
-    """此版本/糾錯等級下 alphanumeric 模式最多可放幾個字元。"""
+    """Maximum number of alphanumeric characters for this version / ECC level."""
     bits = data_codewords(ver, ecl) * 8 - 4 - _cc_bits(ver)
     return (bits // 11) * 2 + (1 if bits % 11 >= 6 else 0)
 
@@ -136,8 +147,9 @@ def _align_positions(ver):
 
 
 def _build_codewords(text, ver, ecl):
+    """Encode text as data codewords, add RS error correction and interleave blocks."""
     cap = data_codewords(ver, ecl) * 8
-    acc = 0      # 以一個大整數累積 bit
+    acc = 0      # bit buffer accumulated in one big integer
     nbits = 0
 
     def app(val, n):
@@ -145,7 +157,7 @@ def _build_codewords(text, ver, ecl):
         acc = (acc << n) | val
         nbits += n
 
-    app(0b0010, 4)
+    app(0b0010, 4)                      # mode indicator: alphanumeric
     app(len(text), _cc_bits(ver))
     idx = _ALNUM_IDX
     n = len(text)
@@ -154,12 +166,12 @@ def _build_codewords(text, ver, ecl):
     if n % 2:
         app(idx[text[-1]], 6)
     if nbits > cap:
-        raise ValueError("資料太大，放不進 QR 版本 %d" % ver)
-    app(0, min(4, cap - nbits))
-    app(0, (-nbits) % 8)
+        raise ValueError("data does not fit in QR version %d" % ver)
+    app(0, min(4, cap - nbits))         # terminator
+    app(0, (-nbits) % 8)                # pad to a byte boundary
     data = list(acc.to_bytes(nbits // 8, "big"))
     pad = 0xEC
-    while len(data) < cap // 8:
+    while len(data) < cap // 8:         # pad bytes alternate 0xEC / 0x11
         data.append(pad)
         pad ^= 0xEC ^ 0x11
 
@@ -176,7 +188,7 @@ def _build_codewords(text, ver, ecl):
         k += dl
         ecc = _rs_remainder(dat, ecc_len)
         if i < nshort:
-            dat = dat + [0]
+            dat = dat + [0]             # placeholder, skipped when interleaving
         blocks.append(dat + ecc)
     result = []
     skip = short_len - ecc_len
@@ -202,7 +214,7 @@ _MASK_CACHE = {}
 
 
 def _mask_pattern(ver, m, fn):
-    """預先算好「某版本某遮罩」要翻轉的位置（每列一個整數 bitmask）。"""
+    """Precomputed modules flipped by mask m for this version (one int bitmask per row)."""
     key = (ver, m)
     pat = _MASK_CACHE.get(key)
     if pat is None:
@@ -221,46 +233,46 @@ def _mask_pattern(ver, m, fn):
 
 
 def _penalty(rows, size):
-    """rows: 每列一個整數（最高位 = 最左邊）。"""
+    """Mask penalty score. rows: one int per row, most significant bit = leftmost module."""
     p = 0
     strs = [format(r, "0%db" % size) for r in rows]
     cols = ["".join(c) for c in zip(*strs)]
     for line in strs + cols:
-        for m in _RUN_RE.finditer(line):
+        for m in _RUN_RE.finditer(line):            # rule 1: runs of 5+ same-color modules
             p += len(m.group()) - 2
-        padded = "0000" + line + "0000"
+        padded = "0000" + line + "0000"             # rule 3: finder-like patterns
         p += 40 * (padded.count("10111010000") + padded.count("00001011101"))
     full = (1 << (size - 1)) - 1
-    for a, b in zip(rows, rows[1:]):
+    for a, b in zip(rows, rows[1:]):                # rule 2: 2x2 same-color blocks
         e = ~(a ^ b)
         h = ~(a ^ (a >> 1))
         p += 3 * bin(e & (e >> 1) & h & full).count("1")
-    dark = sum(s.count("1") for s in strs)
+    dark = sum(s.count("1") for s in strs)          # rule 4: dark/light balance
     total = size * size
     k = (abs(dark * 20 - total * 10) + total - 1) // total - 1
     return p + k * 10
 
 
 def make_qr(text, ver, ecl, mask=None):
-    """產生 QR code。回傳每列一個整數的 list（bit=1 為黑；最高位 = 最左邊）。"""
+    """Build a QR code. Returns one int per row (bit 1 = dark, MSB = leftmost module)."""
     size = ver * 4 + 17
     mod = [[False] * size for _ in range(size)]
-    fn = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]     # True = function module (not data)
 
     def setf(x, y, dark):
         mod[y][x] = dark
         fn[y][x] = True
 
-    for i in range(size):                       # timing patterns
+    for i in range(size):                           # timing patterns
         setf(6, i, i % 2 == 0)
         setf(i, 6, i % 2 == 0)
-    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):   # finder patterns
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):   # finder patterns + separators
         for dy in range(-4, 5):
             for dx in range(-4, 5):
                 x, y = cx + dx, cy + dy
                 if 0 <= x < size and 0 <= y < size:
                     setf(x, y, max(abs(dx), abs(dy)) not in (2, 4))
-    pos = _align_positions(ver)                 # alignment patterns
+    pos = _align_positions(ver)                     # alignment patterns
     n = len(pos)
     for i in range(n):
         for j in range(n):
@@ -288,10 +300,10 @@ def make_qr(text, ver, ecl, mask=None):
             setf(size - 1 - i, 8, g(i))
         for i in range(8, 15):
             setf(8, size - 15 + i, g(i))
-        setf(8, size - 8, True)
+        setf(8, size - 8, True)                     # the always-dark module
 
-    draw_format(0)                              # 先佔位
-    if ver >= 7:                                # version information
+    draw_format(0)                                  # reserve the format areas
+    if ver >= 7:                                    # version information
         rem = ver
         for _ in range(12):
             rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
@@ -302,12 +314,12 @@ def make_qr(text, ver, ecl, mask=None):
             setf(a, b, bit)
             setf(b, a, bit)
 
-    cw = _build_codewords(text, ver, ecl)       # 放資料（之字形）
+    cw = _build_codewords(text, ver, ecl)           # place data in the zigzag order
     total_bits = len(cw) * 8
     i = 0
     for right in range(size - 1, 0, -2):
         if right <= 6:
-            right -= 1
+            right -= 1                              # skip the vertical timing column
         upward = ((right + 1) & 2) == 0
         for vert in range(size):
             y = size - 1 - vert if upward else vert
@@ -341,7 +353,7 @@ def make_qr(text, ver, ecl, mask=None):
 
 
 # ===========================================================================
-# 2. Base45（RFC 9285）：二進位 <-> QR alphanumeric 字元，效率約 97%
+# 2. Base45 (RFC 9285): binary <-> QR alphanumeric characters, ~97% efficient
 # ===========================================================================
 
 def b45encode(data):
@@ -360,22 +372,119 @@ def b45len(nbytes):
 
 
 # ===========================================================================
-# 3. 封包格式（全部 big-endian，最後 4 bytes 是 CRC32）
-#    共同表頭: magic 'Q'(0x51) | type(1) | session(4) | total(4)
-#    type 1 = meta: blob_len(4) orig_len(4) file_crc(4) flags(1) chunk(2)
-#                   name_len(2) name(utf-8)
-#    type 2 = data: index(4) payload
+# 3. LT fountain code
+#
+#    The blob is split into K blocks of `chunk` bytes (the last one is padded
+#    with zeros). Each data frame carries a 32-bit seed:
+#      seed <  K : the source block number `seed` itself (systematic part)
+#      seed >= K : XOR of d distinct blocks; d and the block numbers are
+#                  derived from the seed with the PRNG and degree
+#                  distribution below
+#    The receiver (index.html) implements the same functions bit-for-bit and
+#    decodes with a peeling (belief propagation) decoder.
+#
+#    Determinism matters: Python and JavaScript must pick exactly the same
+#    blocks for a seed. So the PRNG uses only 32-bit integer operations, and
+#    the degree CDF uses only + and / on doubles (correctly rounded in both
+#    languages). The two robust soliton parameters that need log() are
+#    computed here and sent to the receiver in the meta frame.
 # ===========================================================================
 
-MAGIC = 0x51
+M32 = 0xFFFFFFFF
+
+
+def _imul(a, b):
+    return (a * b) & M32
+
+
+class Prng:
+    """xorshift32, seeded through a murmur3-style finalizer."""
+
+    def __init__(self, seed):
+        x = (seed + 0x9E3779B9) & M32
+        x = _imul(x ^ (x >> 16), 0x85EBCA6B)
+        x = _imul(x ^ (x >> 13), 0xC2B2AE35)
+        x ^= x >> 16
+        self.x = x or 0x6D2B79F5
+
+    def next(self):
+        x = self.x
+        x ^= (x << 13) & M32
+        x ^= x >> 17
+        x ^= (x << 5) & M32
+        self.x = x
+        return x
+
+
+def robust_soliton_params(k, c=0.1, delta=0.5):
+    """Spike position S and spike weight (as a 32-bit fixed-point fraction)."""
+    if k <= 1:
+        return 1, 0
+    r = c * math.log(k / delta) * math.sqrt(k)
+    s = max(1, min(k, int(round(k / r))))
+    w = r * math.log(r / delta) / k if r > delta else 0.0
+    return s, max(0, min(M32, int(round(w * 4294967296.0))))
+
+
+def degree_cdf(k, spike, spike_w):
+    """Unnormalized cumulative robust soliton distribution for degrees 1..k."""
+    w = spike_w / 4294967296.0
+    cdf = []
+    cum = 0.0
+    for d in range(1, k + 1):
+        p = 1 / k if d == 1 else 1 / (d * (d - 1))     # ideal soliton
+        if d < spike:
+            p += 1 / (d * spike)                        # robust part
+        elif d == spike:
+            p += w                                      # spike
+        cum += p
+        cdf.append(cum)
+    return cdf
+
+
+def lt_indices(seed, k, cdf):
+    """Source block numbers combined into the frame with this seed."""
+    if seed < k:
+        return [seed]
+    rng = Prng(seed)
+    u = rng.next() / 4294967296.0 * cdf[-1]
+    lo, hi = 0, k - 1                   # first degree whose CDF exceeds u
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if cdf[mid] > u:
+            hi = mid
+        else:
+            lo = mid + 1
+    d = lo + 1
+    picked = []
+    seen = set()
+    while len(picked) < d:
+        i = rng.next() % k
+        if i not in seen:
+            seen.add(i)
+            picked.append(i)
+    return picked
+
+
+# ===========================================================================
+# 4. Packet format (big-endian; the last 4 bytes are a CRC32 of the rest)
+#    Common header: magic 'L'(0x4C) | type(1) | session(4) | K(4)
+#    type 1 = meta: blob_len(4) orig_len(4) file_crc(4) flags(1) chunk(2)
+#                   lt_spike(4) lt_spike_w(4) name_len(2) name(UTF-8)
+#    type 2 = data: seed(4) payload(chunk bytes)
+# ===========================================================================
+
+MAGIC = 0x4C
 T_META, T_DATA = 1, 2
 HDR = 10
 DATA_OVERHEAD = HDR + 4 + 4
+META_FIXED = HDR + 4 + 4 + 4 + 1 + 2 + 4 + 4 + 2 + 4
 FLAG_ZLIB = 1
+META_EVERY = 20                         # one meta frame before every 20 data frames
 
 
 def _with_crc(b):
-    return b + struct.pack(">I", zlib.crc32(b) & 0xFFFFFFFF)
+    return b + struct.pack(">I", zlib.crc32(b) & M32)
 
 
 class Transfer:
@@ -384,12 +493,12 @@ class Transfer:
             raw = f.read()
         self.name = os.path.basename(path)
         self.orig_len = len(raw)
-        self.file_crc = zlib.crc32(raw) & 0xFFFFFFFF
+        self.file_crc = zlib.crc32(raw) & M32
         self.flags = 0
         blob = raw
         if compress and raw:
             z = zlib.compress(raw, 9)
-            if len(z) < len(raw) * 0.95:
+            if len(z) < len(raw) * 0.95:            # only when it saves at least 5%
                 blob, self.flags = z, FLAG_ZLIB
         self.blob = blob
         self.ver, self.ecl = ver, ecl
@@ -398,60 +507,60 @@ class Transfer:
         self.chunk = pkt - DATA_OVERHEAD
         if self.chunk < 8:
             raise SystemExit("QR 版本太小，請用較大的 -v")
-        self.total = max(1, (len(blob) + self.chunk - 1) // self.chunk)
-        # session 由內容決定：同一檔案同樣參數重開傳送端，手機端的進度不會遺失
-        self.session = zlib.crc32(self.name.encode() + struct.pack(">HB", ver, ecl) + blob) & 0xFFFFFFFF
+        self.k = max(1, (len(blob) + self.chunk - 1) // self.chunk)
+        padded = blob + b"\0" * (self.k * self.chunk - len(blob))
+        self.blocks = [int.from_bytes(padded[i * self.chunk:(i + 1) * self.chunk], "big")
+                       for i in range(self.k)]
+        self.spike, self.spike_w = robust_soliton_params(self.k)
+        self.cdf = degree_cdf(self.k, self.spike, self.spike_w)
+        # The session id depends only on the content and parameters, so restarting
+        # the sender with the same file and options keeps the phone's progress.
+        self.session = zlib.crc32(b"LT1" + self.name.encode() + struct.pack(">HB", ver, ecl) + blob) & M32
         name_b = self.name.encode("utf-8")
-        max_name = pkt - (HDR + 17 + 4)
-        while len(name_b) > max_name:   # 檔名太長就截斷（保留合法 UTF-8）
+        max_name = pkt - META_FIXED
+        while len(name_b) > max_name:   # truncate long names, keeping valid UTF-8
             name_b = name_b[:max_name].decode("utf-8", "ignore").encode("utf-8")
             max_name -= 1
         self.meta_packet = _with_crc(
-            struct.pack(">BBII", MAGIC, T_META, self.session, self.total)
-            + struct.pack(">IIIBHH", len(blob), self.orig_len, self.file_crc, self.flags, self.chunk, len(name_b))
+            struct.pack(">BBII", MAGIC, T_META, self.session, self.k)
+            + struct.pack(">IIIBHIIH", len(blob), self.orig_len, self.file_crc, self.flags,
+                          self.chunk, self.spike, self.spike_w, len(name_b))
             + name_b)
 
+    def payload(self, seed):
+        v = 0
+        for i in lt_indices(seed, self.k, self.cdf):
+            v ^= self.blocks[i]
+        return v.to_bytes(self.chunk, "big")
+
     def packet(self, fid):
-        """fid = -1 表示 meta，否則為 data chunk 索引（0 起算）。"""
+        """fid -1 is the meta frame; otherwise fid is the LT seed."""
         if fid < 0:
             return self.meta_packet
-        c = self.blob[fid * self.chunk:(fid + 1) * self.chunk]
-        return _with_crc(struct.pack(">BBIII", MAGIC, T_DATA, self.session, self.total, fid) + c)
+        return _with_crc(struct.pack(">BBIII", MAGIC, T_DATA, self.session, self.k, fid)
+                         + self.payload(fid))
 
     def qr(self, fid, mask=None):
         return make_qr(b45encode(self.packet(fid)), self.ver, self.ecl, mask)
 
-    def schedule(self, only=None, meta_every=20):
-        ids = sorted(only) if only else list(range(self.total))
-        seq = []
-        for k, fid in enumerate(ids):
-            if k % meta_every == 0:
-                seq.append(-1)
-            seq.append(fid)
-        return seq
+
+def frame_at(pos):
+    """Frame id at playback position pos: a meta frame, then META_EVERY seeds, and so on.
+
+    Seeds count up from 0, so the first K data frames are the plain source
+    blocks and every later one is a fresh fountain-coded frame.
+    """
+    q, r = divmod(pos, META_EVERY + 1)
+    return -1 if r == 0 else q * META_EVERY + r - 1
 
 
-def parse_ranges(s, total):
-    """'1-5, 9, 12-20' (1 起算) → set of 0 起算索引；空字串 → None（全部）"""
-    s = s.strip()
-    if not s:
-        return None
-    out = set()
-    for part in re.split(r"[,\s]+", s):
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            a, b = int(a), int(b)
-        else:
-            a = b = int(part)
-        for i in range(max(1, a), min(total, b) + 1):
-            out.add(i - 1)
-    return out or None
+def loop_length(n_data):
+    """Number of positions needed to show n_data data frames with their meta frames."""
+    return n_data + (n_data + META_EVERY - 1) // META_EVERY
 
 
 # ===========================================================================
-# 4. PNG 輸出（--export 用，純 zlib）
+# 5. PNG output (for --export), using zlib only
 # ===========================================================================
 
 def write_png(path, rows, size, scale=4, border=4):
@@ -465,13 +574,13 @@ def write_png(path, rows, size, scale=4, border=4):
         for x in range(size - 1, -1, -1):
             px += (b"\x00" if (r >> x) & 1 else b"\xff") * scale
         px += b"\xff" * (border * scale)
-        line = b"\x00" + bytes(px)
+        line = b"\x00" + bytes(px)                  # filter type 0 per scanline
         lines.extend([line] * scale)
     for _ in range(border * scale):
         lines.append(white_row)
 
     def chunk(t, d):
-        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & M32)
 
     png = (b"\x89PNG\r\n\x1a\n"
            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, w, 8, 0, 0, 0, 0))
@@ -482,11 +591,27 @@ def write_png(path, rows, size, scale=4, border=4):
 
 
 # ===========================================================================
-# 5. tkinter 播放視窗
+# 6. tkinter player
 # ===========================================================================
 
+def _info_line(tr):
+    return "%s   %s bytes%s   |   K=%d 塊 × %d bytes   |   QR v%d-%s   |   LT 噴泉碼" % (
+        tr.name, format(tr.orig_len, ","),
+        " (zlib→%s)" % format(len(tr.blob), ",") if tr.flags & FLAG_ZLIB else "",
+        tr.k, tr.chunk, tr.ver, ECL_NAMES[tr.ecl])
+
+
+def _frame_label(fid, k):
+    if fid < 0:
+        return "META"
+    if fid < k:
+        return "%d/%d" % (fid + 1, k)
+    return "LT #%d" % (fid - k + 1)
+
+
 class Player:
-    BORDER = 4  # quiet zone（模組數）
+    BORDER = 4      # quiet zone, in modules
+    AHEAD = 40      # frames precomputed ahead of the playback position
 
     def __init__(self, tr, fps, scale, mask):
         import tkinter as tk
@@ -495,9 +620,7 @@ class Player:
         self.fps = fps
         self.mask = mask
         self.size = tr.ver * 4 + 17
-        self.cache = {}
-        self.only = None
-        self.seq = tr.schedule()
+        self.cache = {}                 # playback position -> QR rows
         self.pos = 0
         self.paused = False
         self.img = None
@@ -511,41 +634,28 @@ class Player:
             scale = max(2, int(min(sh * 0.78, sw * 0.9) // n))
         self.scale = scale
 
-        info = _info_line(tr)
-        tk.Label(root, text=info, bg="white", font=("TkDefaultFont", 11)).pack(pady=(6, 0))
+        tk.Label(root, text=_info_line(tr), bg="white", font=("TkDefaultFont", 11)).pack(pady=(6, 0))
         self.canvas = tk.Canvas(root, bg="white", highlightthickness=0, width=n * scale, height=n * scale)
         self.canvas.pack(expand=True)
         self.item = self.canvas.create_image(0, 0, anchor="nw")
 
         bar = tk.Frame(root, bg="white")
         bar.pack(fill="x", pady=4)
-        self.status = tk.Label(bar, text="", bg="white", font=("TkFixedFont", 11), width=34, anchor="w")
+        self.status = tk.Label(bar, text="", bg="white", font=("TkFixedFont", 11), width=30, anchor="w")
         self.status.pack(side="left", padx=8)
-        tk.Label(bar, text="只播放(例 3,7,10-15)：", bg="white").pack(side="left")
-        self.only_var = tk.StringVar()
-        ent = tk.Entry(bar, textvariable=self.only_var, width=28)
-        ent.pack(side="left")
-        ent.bind("<Return>", lambda e: self.apply_only())
-        tk.Button(bar, text="套用", command=self.apply_only).pack(side="left", padx=2)
-        tk.Button(bar, text="全部", command=self.clear_only).pack(side="left", padx=2)
-        tk.Label(bar, text="空白=暫停 ↑↓=速度 +/-=大小 F=全螢幕", bg="white", fg="#666").pack(side="right", padx=8)
+        tk.Label(bar, text="空白=暫停 ←→=逐張 ↑↓=速度 +/-=大小 F=全螢幕 Esc=結束",
+                 bg="white", fg="#666").pack(side="right", padx=8)
 
-        def key(fn):
-            def h(e):
-                if e.widget is ent:
-                    return
-                fn()
-            return h
-        root.bind("<space>", key(self.toggle_pause))
-        root.bind("<Right>", key(lambda: self.step(1)))
-        root.bind("<Left>", key(lambda: self.step(-1)))
-        root.bind("<Up>", key(lambda: self.set_fps(self.fps * 1.25)))
-        root.bind("<Down>", key(lambda: self.set_fps(self.fps / 1.25)))
+        root.bind("<space>", lambda e: self.toggle_pause())
+        root.bind("<Right>", lambda e: self.step(1))
+        root.bind("<Left>", lambda e: self.step(-1))
+        root.bind("<Up>", lambda e: self.set_fps(self.fps * 1.25))
+        root.bind("<Down>", lambda e: self.set_fps(self.fps / 1.25))
         for k in ("<plus>", "<equal>", "<KP_Add>"):
-            root.bind(k, key(lambda: self.set_scale(self.scale + 1)))
+            root.bind(k, lambda e: self.set_scale(self.scale + 1))
         for k in ("<minus>", "<KP_Subtract>"):
-            root.bind(k, key(lambda: self.set_scale(self.scale - 1)))
-        root.bind("<f>", key(self.toggle_full))
+            root.bind(k, lambda e: self.set_scale(self.scale - 1))
+        root.bind("<f>", lambda e: self.toggle_full())
         root.bind("<F11>", lambda e: self.toggle_full())
         root.bind("<Escape>", lambda e: self.escape())
 
@@ -555,26 +665,33 @@ class Player:
         self.show()
         root.after(10, self.tick)
 
-    # ---- QR 產生與快取 ----
-    def get(self, fid):
-        r = self.cache.get(fid)
+    # ---- QR generation and caching ----
+    def get(self, pos):
+        r = self.cache.get(pos)
         if r is None:
-            r = self.tr.qr(fid, self.mask)
-            self.cache[fid] = r
+            r = self.tr.qr(frame_at(pos), self.mask)
+            self.cache[pos] = r
         return r
 
     def precompute(self):
-        for fid in [-1] + list(range(self.tr.total)):
-            if self.stop:
-                return
-            if fid not in self.cache:
-                self.cache[fid] = self.tr.qr(fid, self.mask)
-            time.sleep(0.001)  # 讓出 GIL，避免播放卡頓
+        """Background thread: keep the next AHEAD frames ready, drop old ones."""
+        while not self.stop:
+            base = self.pos
+            for p in list(self.cache):
+                if p < base - 2:
+                    self.cache.pop(p, None)
+            todo = [p for p in range(base, base + self.AHEAD) if p not in self.cache]
+            if not todo:
+                time.sleep(0.05)
+                continue
+            p = todo[0]
+            self.cache[p] = self.tr.qr(frame_at(p), self.mask)
+            time.sleep(0.001)   # release the GIL so playback stays smooth
 
-    # ---- 顯示 ----
+    # ---- drawing ----
     def show(self):
-        fid = self.seq[self.pos % len(self.seq)]
-        rows = self.get(fid)
+        fid = frame_at(self.pos)
+        rows = self.get(self.pos)
         size, b = self.size, self.BORDER
         n = size + 2 * b
         white = "{" + " ".join(["#fff"] * n) + "}"
@@ -588,20 +705,19 @@ class Player:
         self.img = base.zoom(self.scale) if self.scale > 1 else base
         self.canvas.itemconfigure(self.item, image=self.img)
         self.canvas.configure(width=n * self.scale, height=n * self.scale)
-        label = "META" if fid < 0 else "%d/%d" % (fid + 1, self.tr.total)
-        extra = "  [只播 %d 張]" % len(self.only) if self.only else ""
-        self.status.configure(text="%s %-11s %4.1f fps%s" % ("⏸" if self.paused else "▶", label, self.fps, extra))
+        self.status.configure(text="%s %-12s %4.1f fps" % (
+            "⏸" if self.paused else "▶", _frame_label(fid, self.tr.k), self.fps))
 
     def tick(self):
         if not self.paused:
             now = time.monotonic()
             if now >= self.next_t:
-                self.pos = (self.pos + 1) % len(self.seq)
+                self.pos += 1
                 self.show()
                 self.next_t = max(self.next_t + 1.0 / self.fps, now)
         self.root.after(5, self.tick)
 
-    # ---- 控制 ----
+    # ---- controls ----
     def toggle_pause(self):
         self.paused = not self.paused
         self.next_t = time.monotonic()
@@ -609,7 +725,7 @@ class Player:
 
     def step(self, d):
         self.paused = True
-        self.pos = (self.pos + d) % len(self.seq)
+        self.pos = max(0, self.pos + d)
         self.show()
 
     def set_fps(self, f):
@@ -619,21 +735,6 @@ class Player:
     def set_scale(self, s):
         self.scale = max(1, s)
         self.show()
-
-    def apply_only(self):
-        try:
-            self.only = parse_ranges(self.only_var.get(), self.tr.total)
-        except ValueError:
-            self.only_var.set("格式錯誤")
-            return
-        self.seq = self.tr.schedule(self.only)
-        self.pos = 0
-        self.show()
-        self.root.focus_set()
-
-    def clear_only(self):
-        self.only_var.set("")
-        self.apply_only()
 
     def toggle_full(self):
         self.root.attributes("-fullscreen", not self.root.attributes("-fullscreen"))
@@ -651,8 +752,9 @@ class Player:
 
 
 # ===========================================================================
-# 6. 瀏覽器播放（--browser；Mac 內建 Python 的 Tk 壞掉時自動使用）
-#    產生一個獨立 HTML 檔，用瀏覽器開啟播放，同樣不需安裝任何套件
+# 7. Browser player (--browser; used automatically when Tk is unusable)
+#    Generates a standalone HTML page with a finite, looping set of frames:
+#    the K source blocks followed by K * repair fountain-coded frames.
 # ===========================================================================
 
 _PLAYER_HTML = """<!DOCTYPE html>
@@ -665,99 +767,87 @@ _PLAYER_HTML = """<!DOCTYPE html>
  #st{font:14px ui-monospace,Menlo,monospace;min-width:19em} #help{margin-left:auto;color:#777}
 </style></head><body>
 <div id="info"></div><canvas id="c"></canvas>
-<div id="bar"><span id="st"></span>只播放(例 3,7,10-15)：<input id="only" size="28">
-<button id="ap">套用</button><button id="all">全部</button>
+<div id="bar"><span id="st"></span>
 <span id="help">空白=暫停 ←→=逐張 ↑↓=速度 +/-=大小 F=全螢幕</span></div>
 <script>
 const D=__DATA__;
-const size=D.size,B=4,n=size+2*B,nb=Math.ceil(size/8);
+const size=D.size,B=4,n=size+2*B,nb=Math.ceil(size/8),EVERY=D.every;
 const frames=D.frames.map(s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
 const cv=document.getElementById("c"),ctx=cv.getContext("2d"),st=document.getElementById("st");
 document.getElementById("info").textContent=D.info;
-let fps=D.fps,scale=D.scale,paused=false,pos=0,only=null,seq=[];
-function schedule(){const ids=only?[...only].sort((a,b)=>a-b):[...Array(D.total).keys()];seq=[];
- ids.forEach((f,k)=>{if(k%20===0)seq.push(-1);seq.push(f);});pos=0;}
+// Same layout as frame_at() in qrsend.py: a meta frame, then EVERY data frames, repeat.
+const nData=frames.length-1,L=nData+Math.ceil(nData/EVERY);
+function frameAt(p){p%=L;const q=Math.floor(p/(EVERY+1)),r=p%(EVERY+1);return r===0?-1:q*EVERY+r-1;}
+function label(f){return f<0?"META":f<D.k?(f+1)+"/"+D.k:"LT #"+(f-D.k+1);}
+let fps=D.fps,scale=D.scale,paused=false,pos=0;
 function autoScale(){return Math.max(2,Math.floor(Math.min(innerHeight-80,innerWidth-20)/n));}
-function draw(){const fid=seq[pos%seq.length],f=frames[fid+1],px=n*scale;
+function draw(){const fid=frameAt(pos),f=frames[fid+1],px=n*scale;
  if(cv.width!==px){cv.width=cv.height=px;}
  ctx.fillStyle="#fff";ctx.fillRect(0,0,px,px);ctx.fillStyle="#000";
  for(let y=0;y<size;y++)for(let x=0;x<size;x++)
   if(f[y*nb+(x>>3)]&(0x80>>(x&7)))ctx.fillRect((x+B)*scale,(y+B)*scale,scale,scale);
- st.textContent=(paused?"⏸ ":"▶ ")+(fid<0?"META":(fid+1)+"/"+D.total).padEnd(11)+fps.toFixed(1)+" fps"+(only?"  [只播 "+only.size+" 張]":"");}
+ st.textContent=(paused?"⏸ ":"▶ ")+label(fid).padEnd(12)+fps.toFixed(1)+" fps";}
 let next=performance.now();
-function tick(t){if(!paused&&t>=next){pos=(pos+1)%seq.length;draw();next=Math.max(next+1000/fps,t);}requestAnimationFrame(tick);}
-function parse(s){s=s.trim();if(!s)return null;const o=new Set();
- for(const p of s.split(/[,\\s]+/)){if(!p)continue;const m=p.match(/^(\\d+)(?:-(\\d+))?$/);if(!m)throw 0;
-  const a=+m[1],b=m[2]?+m[2]:a;for(let i=Math.max(1,a);i<=Math.min(D.total,b);i++)o.add(i-1);}
- return o.size?o:null;}
-const inp=document.getElementById("only");
-function apply(){try{only=parse(inp.value);}catch(e){inp.value="格式錯誤";return;}schedule();draw();inp.blur();}
-document.getElementById("ap").onclick=apply;
-document.getElementById("all").onclick=()=>{inp.value="";apply();};
-inp.onkeydown=e=>{if(e.key==="Enter")apply();};
-addEventListener("keydown",e=>{if(e.target===inp)return;const k=e.key;
+function tick(t){if(!paused&&t>=next){pos=(pos+1)%L;draw();next=Math.max(next+1000/fps,t);}requestAnimationFrame(tick);}
+addEventListener("keydown",e=>{const k=e.key;
  if(k===" "){paused=!paused;next=performance.now();}
- else if(k==="ArrowRight"||k==="ArrowLeft"){paused=true;pos=(pos+(k==="ArrowRight"?1:seq.length-1))%seq.length;}
+ else if(k==="ArrowRight"||k==="ArrowLeft"){paused=true;pos=(pos+(k==="ArrowRight"?1:L-1))%L;}
  else if(k==="ArrowUp")fps=Math.min(60,fps*1.25);else if(k==="ArrowDown")fps=Math.max(0.5,fps/1.25);
  else if(k==="+"||k==="=")scale++;else if(k==="-")scale=Math.max(1,scale-1);
  else if(k==="f"||k==="F"){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();}
  else return;e.preventDefault();draw();});
 addEventListener("resize",()=>{if(!D.fixedScale){scale=autoScale();draw();}});
-if(!scale)scale=autoScale();schedule();draw();requestAnimationFrame(tick);
+if(!scale)scale=autoScale();draw();requestAnimationFrame(tick);
 </script></body></html>
 """
 
 
-def export_html(tr, path, fps, scale, mask):
+def export_html(tr, path, fps, scale, mask, repair):
     import base64
     import json
     size = tr.ver * 4 + 17
     nb = (size + 7) // 8
-    shift = nb * 8 - size
+    shift = nb * 8 - size               # left-align each row in whole bytes
+    n_data = tr.k + max(10, int(math.ceil(tr.k * repair)))
+    ids = [-1] + list(range(n_data))    # frames[0] is meta, frames[1 + seed] is data
     frames = []
-    ids = [-1] + list(range(tr.total))
-    for k, fid in enumerate(ids):
+    for j, fid in enumerate(ids):
         rows = tr.qr(fid, mask)
         b = b"".join((r << shift).to_bytes(nb, "big") for r in rows)
         frames.append(base64.b64encode(b).decode("ascii"))
-        if k % 20 == 0 or k == len(ids) - 1:
-            print("\r產生 QR %d/%d" % (k + 1, len(ids)), end="", flush=True)
+        if j % 20 == 0 or j == len(ids) - 1:
+            print("\r產生 QR %d/%d" % (j + 1, len(ids)), end="", flush=True)
     print()
     data = {
-        "size": size, "total": tr.total, "fps": fps, "scale": scale, "fixedScale": bool(scale),
-        "frames": frames, "info": _info_line(tr),
+        "size": size, "k": tr.k, "fps": fps, "scale": scale, "fixedScale": bool(scale),
+        "every": META_EVERY, "frames": frames, "info": _info_line(tr),
     }
     title = tr.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     js = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
     html = _PLAYER_HTML.replace("__TITLE__", title).replace("__DATA__", js)
     with open(path, "w", encoding="utf-8") as f:
         f.write(html)
-
-
-def _info_line(tr):
-    return "%s   %s bytes%s   |   %d 張 × %d bytes   |   QR v%d-%s" % (
-        tr.name, format(tr.orig_len, ","),
-        " (zlib→%s)" % format(len(tr.blob), ",") if tr.flags & FLAG_ZLIB else "",
-        tr.total, tr.chunk, tr.ver, ECL_NAMES[tr.ecl])
+    return n_data
 
 
 def tk_problem():
-    """回傳 None 表示 tkinter 可用；否則回傳原因。"""
+    """None if tkinter is usable, otherwise the reason (shown to the user)."""
     try:
         import tkinter
     except ImportError:
         return "這個 Python 沒有 tkinter"
     if sys.platform == "darwin" and tkinter.TkVersion < 8.6:
+        # Apple's bundled Tk 8.5 draws blank windows on current macOS.
         return "這個 Python 使用 macOS 內建、已停止維護的 Tk %s，視窗會是一片空白" % tkinter.TkVersion
     return None
 
 
 # ===========================================================================
-# 7. main
+# 8. main
 # ===========================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="把檔案轉成循環播放的 QR code（純 Python）")
+    ap = argparse.ArgumentParser(description="把檔案轉成連續播放的 QR code（LT 噴泉碼，純 Python）")
     ap.add_argument("file")
     ap.add_argument("-v", "--version", type=int, default=20, help="QR 版本 1-40（越大一張越多資料，但越難讀；預設 20）")
     ap.add_argument("-e", "--ecc", default="M", choices=list("LMQH"), help="糾錯等級（預設 M）")
@@ -765,7 +855,9 @@ def main():
     ap.add_argument("-s", "--scale", type=int, default=0, help="每個模組幾個像素（預設自動依螢幕大小）")
     ap.add_argument("--mask", type=int, default=None, choices=range(8), help="固定遮罩（預設自動挑最佳）")
     ap.add_argument("--no-compress", action="store_true", help="不要先用 zlib 壓縮")
-    ap.add_argument("--export", metavar="DIR", help="不開視窗，把一輪所有畫面輸出成 PNG 到 DIR")
+    ap.add_argument("--repair", type=float, default=1.0,
+                    help="瀏覽器 / PNG 模式中，噴泉碼張數為原始塊數的幾倍（預設 1.0；視窗模式會無限產生）")
+    ap.add_argument("--export", metavar="DIR", help="不開視窗，把所有畫面輸出成 PNG 到 DIR")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--browser", nargs="?", const="", metavar="HTML",
                    help="改用瀏覽器播放：產生 HTML 檔並自動開啟（可指定輸出路徑）")
@@ -773,22 +865,26 @@ def main():
     a = ap.parse_args()
     if not 1 <= a.version <= 40:
         ap.error("版本需介於 1 到 40")
+    if a.repair < 0:
+        ap.error("--repair 不能是負數")
 
     tr = Transfer(a.file, a.version, ECL_NAMES.index(a.ecc), not a.no_compress)
-    print("檔案 %s：%d bytes%s，共 %d 張（每張 %d bytes），QR v%d-%s"
+    print("檔案 %s：%d bytes%s，切成 K=%d 塊（每塊 %d bytes），QR v%d-%s"
           % (tr.name, tr.orig_len, "（壓縮後 %d）" % len(tr.blob) if tr.flags else "",
-             tr.total, tr.chunk, tr.ver, a.ecc))
-    print("session %08X  file CRC32 %08X" % (tr.session, tr.file_crc))
+             tr.k, tr.chunk, tr.ver, a.ecc))
+    print("session %08X  file CRC32 %08X  LT spike=%d" % (tr.session, tr.file_crc, tr.spike))
 
     if a.export:
         os.makedirs(a.export, exist_ok=True)
         size = tr.ver * 4 + 17
         scale = a.scale or 4
-        for k, fid in enumerate([-1] + list(range(tr.total))):
+        n_data = tr.k + max(10, int(math.ceil(tr.k * a.repair)))
+        ids = [-1] + list(range(n_data))
+        for j, fid in enumerate(ids):
             name = "meta.png" if fid < 0 else "frame_%05d.png" % (fid + 1)
             write_png(os.path.join(a.export, name), tr.qr(fid, a.mask), size, scale)
-            print("\r輸出 %d/%d" % (k + 1, tr.total + 1), end="", flush=True)
-        print("\n完成：", a.export)
+            print("\r輸出 %d/%d" % (j + 1, len(ids)), end="", flush=True)
+        print("\n完成：%s（前 %d 張為原始資料，其後為噴泉碼）" % (a.export, tr.k))
         return
 
     use_browser = a.browser is not None
@@ -801,9 +897,9 @@ def main():
         import tempfile
         import webbrowser
         path = a.browser or os.path.join(tempfile.gettempdir(), "qrsend_%08X.html" % tr.session)
-        export_html(tr, path, a.fps, a.scale, a.mask)
+        n_data = export_html(tr, path, a.fps, a.scale, a.mask, a.repair)
         path = os.path.abspath(path)
-        print("已產生播放頁：", path)
+        print("已產生播放頁（%d 張原始 + %d 張噴泉碼，循環播放）：%s" % (tr.k, n_data - tr.k, path))
         if not webbrowser.open("file://" + path):
             print("無法自動開啟瀏覽器，請手動用瀏覽器開啟上面的檔案。")
         return

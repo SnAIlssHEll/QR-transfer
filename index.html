@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#111">
 <title>QR 檔案接收器</title>
+<!--
+  Receiver side of the QR file transfer (see qrsend.py).
+  Reads an animated QR stream with the camera, decodes the LT fountain code
+  and offers the rebuilt file for download. Needs HTTPS (or localhost) for
+  camera access. Uses the browser's BarcodeDetector when available and the
+  bundled jsQR library otherwise.
+-->
 <style>
   :root { color-scheme: dark; --ok:#3ddc84; --bad:#ff5c5c; --mut:#999; }
   * { box-sizing: border-box; }
@@ -16,19 +23,19 @@
   #frame { position:absolute; inset:6%; border:3px solid rgba(255,255,255,.35); border-radius:8px; transition:border-color .15s; pointer-events:none; }
   #frame.hit { border-color:var(--ok); }
   #frame.dup { border-color:#5aa0ff; }
+  #hint[hidden] { display:none; }
   #hint { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:20px; color:var(--mut); }
   .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:10px 0; }
   button, select { font:inherit; padding:9px 14px; border-radius:8px; border:1px solid #444; background:#222; color:#eee; }
   button.primary { background:#2a6df4; border-color:#2a6df4; color:#fff; font-weight:600; }
   button.go { background:var(--ok); border-color:var(--ok); color:#000; font-weight:700; }
-  button:disabled { opacity:.45; }
-  .bar { height:12px; background:#2a2a2a; border-radius:6px; overflow:hidden; }
-  #fill { height:100%; width:0; background:var(--ok); transition:width .2s; }
+  .bar { position:relative; height:12px; background:#2a2a2a; border-radius:6px; overflow:hidden; }
+  .bar div { position:absolute; left:0; top:0; height:100%; width:0; transition:width .2s; }
+  #recv { background:#3c6b52; }
+  #fill { background:var(--ok); }
   #info { font-weight:600; word-break:break-all; }
   #stats { color:var(--mut); font-variant-numeric:tabular-nums; font-size:13px; margin-top:4px; }
   #grid { max-width:100%; image-rendering:pixelated; margin-top:8px; border-radius:4px; background:#2a2a2a; }
-  #missingBox { margin-top:6px; font-size:13px; }
-  #missing { font-family:ui-monospace,Menlo,monospace; color:#ffcf5c; word-break:break-all; }
   #done { display:none; margin-top:12px; padding:12px; border:1px solid var(--ok); border-radius:10px; }
   #err { color:var(--bad); white-space:pre-wrap; }
   details { margin-top:16px; color:var(--mut); font-size:13px; }
@@ -59,10 +66,9 @@
   </div>
 
   <div id="info">尚未收到資料</div>
-  <div class="bar"><div id="fill"></div></div>
+  <div class="bar"><div id="recv"></div><div id="fill"></div></div>
   <div id="stats"></div>
   <canvas id="grid" width="600" height="12"></canvas>
-  <div id="missingBox" hidden>缺少（可在電腦端「只播放」輸入）：<span id="missing"></span></div>
 
   <div id="done">
     <div id="doneMsg"></div>
@@ -75,7 +81,8 @@
 
   <details>
     <summary>說明</summary>
-    <p>電腦端執行 <code>python3 qrsend.py 檔案</code> 會循環播放 QR code。本頁收到每一張後依編號組合，全部收齊並通過 CRC32 驗證後即可儲存。漏掉的張數下一輪會再出現；也可以把上方「缺少」清單輸入電腦端的「只播放」欄位，只重播缺少的部分。</p>
+    <p>電腦端執行 <code>python3 qrsend.py 檔案</code> 會連續播放 QR code：前面是原始資料塊，之後是用 LT 噴泉碼混合過的張數。本頁不需要收到特定哪幾張，只要收到略多於總塊數的「任意」張數，就能解出所有資料塊。全部解出並通過 CRC32 驗證後即可儲存。</p>
+    <p>進度條：亮綠色是已解出的資料塊，暗綠色是已收到的不重複張數。噴泉碼常常在最後一刻一次解出一大批，所以亮綠色可能會突然跳到底。</p>
     <p>此頁需要 HTTPS（或 localhost）才能使用相機。中途關掉頁面會失去進度；同一檔案以相同參數重新播放時，只要本頁沒關，進度都會保留。</p>
   </details>
 </main>
@@ -91,6 +98,7 @@ const ALNUM = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 const B45 = new Int16Array(128).fill(-1);
 for (let i = 0; i < ALNUM.length; i++) B45[ALNUM.charCodeAt(i)] = i;
 const b45v = c => c < 128 ? B45[c] : -1;
+
 function b45decode(s) {
   const n = s.length;
   if (n % 3 === 1) return null;
@@ -123,13 +131,123 @@ function crc32(u8, crc = 0) {
   return ~crc >>> 0;
 }
 
-// ---------- 傳輸狀態 ----------
-let S = null;              // 目前的 session
-let lastText = "", scans = 0, decodes = 0;
+// ---------- LT fountain code ----------
+// Must match qrsend.py bit-for-bit: same PRNG, same degree CDF (only + and /
+// on doubles, which are correctly rounded in both languages), same sampling.
+const TWO32 = 4294967296;
+
+function prng(seed) {             // xorshift32 seeded with a murmur3 finalizer
+  let x = (seed + 0x9E3779B9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85EBCA6B) >>> 0;
+  x = Math.imul(x ^ (x >>> 13), 0xC2B2AE35) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  if (!x) x = 0x6D2B79F5;
+  return () => {
+    x = (x ^ (x << 13)) >>> 0;
+    x = (x ^ (x >>> 17)) >>> 0;
+    x = (x ^ (x << 5)) >>> 0;
+    return x;
+  };
+}
+
+function degreeCdf(k, spike, spikeW) {   // unnormalized robust soliton CDF, degrees 1..k
+  const w = spikeW / TWO32, cdf = new Float64Array(k);
+  let cum = 0;
+  for (let d = 1; d <= k; d++) {
+    let p = d === 1 ? 1 / k : 1 / (d * (d - 1));
+    if (d < spike) p += 1 / (d * spike);
+    else if (d === spike) p += w;
+    cum += p;
+    cdf[d - 1] = cum;
+  }
+  return cdf;
+}
+
+function ltIndices(seed, k, cdf) {       // source blocks XORed into this frame
+  if (seed < k) return [seed];          // systematic frame: a plain source block
+  const rnd = prng(seed);
+  const u = rnd() / TWO32 * cdf[k - 1];
+  let lo = 0, hi = k - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (cdf[mid] > u) hi = mid; else lo = mid + 1; }
+  const d = lo + 1, picked = [], seen = new Set();
+  while (picked.length < d) {
+    const i = rnd() % k;
+    if (!seen.has(i)) { seen.add(i); picked.push(i); }
+  }
+  return picked;
+}
+
+function xorInto(dst, src) { for (let i = 0; i < dst.length; i++) dst[i] ^= src[i]; }
+
+// Peeling decoder: every frame is an equation "XOR of these blocks = payload".
+// When an equation has a single unknown block left, that block is solved and
+// removed from every other equation, which may solve more blocks in turn.
+class LTDecoder {
+  constructor(k) {
+    this.k = k;
+    this.cdf = null;                // set once the meta frame arrives
+    this.blocks = new Array(k);     // solved source blocks
+    this.solved = 0;
+    this.seen = new Set();          // seeds already received
+    this.waiting = [];              // coded frames received before the meta frame
+    this.bySrc = new Array(k);      // block -> unsolved equations that contain it
+  }
+  setParams(spike, spikeW) {
+    if (this.cdf) return;
+    this.cdf = degreeCdf(this.k, spike, spikeW);
+    const w = this.waiting; this.waiting = [];
+    for (const [seed, payload] of w) this.addEquation(seed, payload);
+  }
+  // Returns true if the frame was new.
+  add(seed, payload) {
+    if (this.seen.has(seed)) return false;
+    this.seen.add(seed);
+    if (seed >= this.k && !this.cdf) this.waiting.push([seed, payload]);
+    else this.addEquation(seed, payload);
+    return true;
+  }
+  addEquation(seed, payload) {
+    const idx = ltIndices(seed, this.k, this.cdf);
+    const unknown = idx.filter(i => !this.blocks[i]);
+    if (!unknown.length) return;
+    const data = payload.slice();
+    for (const i of idx) if (this.blocks[i]) xorInto(data, this.blocks[i]);
+    if (unknown.length === 1) { this.solve(unknown[0], data); return; }
+    const eq = { rem: new Set(unknown), data, done: false };
+    for (const i of unknown) (this.bySrc[i] ||= []).push(eq);
+  }
+  solve(i0, d0) {
+    const queue = [[i0, d0]];
+    while (queue.length) {
+      const [i, d] = queue.pop();
+      if (this.blocks[i]) continue;
+      this.blocks[i] = d; this.solved++;
+      markGrid(i);
+      const list = this.bySrc[i]; this.bySrc[i] = null;
+      if (!list) continue;
+      for (const eq of list) {
+        if (eq.done) continue;
+        xorInto(eq.data, d);
+        eq.rem.delete(i);
+        if (eq.rem.size === 1) { eq.done = true; queue.push([eq.rem.values().next().value, eq.data]); }
+        else if (eq.rem.size === 0) eq.done = true;
+      }
+    }
+  }
+}
+
+// ---------- Packets ----------
+// Common header: magic 'L'(0x4C) | type(1) | session(4) | K(4); CRC32 at the end.
+// meta (type 1): blob_len(4) orig_len(4) file_crc(4) flags(1) chunk(2)
+//                lt_spike(4) lt_spike_w(4) name_len(2) name
+// data (type 2): seed(4) payload
+const MAGIC = 0x4C;
+let S = null;              // current transfer session
+let lastText = "", scans = 0;
 const t0 = performance.now();
 
-function newSession(session, total) {
-  S = { session, total, chunks: new Array(total), got: 0, meta: null, start: performance.now(), done: false, url: null };
+function newSession(session, k) {
+  S = { session, k, dec: new LTDecoder(k), frames: 0, meta: null, start: performance.now(), done: false, url: null };
   $("done").style.display = "none"; $("err").textContent = "";
   initGrid();
 }
@@ -137,36 +255,29 @@ function newSession(session, total) {
 function handleText(text) {
   if (text === lastText) { flash("dup"); return; }
   const b = b45decode(text);
-  if (!b || b.length < 18 || b[0] !== 0x51) return;
+  if (!b || b.length < 18 || b[0] !== MAGIC) return;
   const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
   if (crc32(b.subarray(0, b.length - 4)) !== dv.getUint32(b.length - 4)) return;
   lastText = text;
-  decodes++;
-  const type = b[1], session = dv.getUint32(2), total = dv.getUint32(6);
-  if (!S || S.session !== session || S.total !== total) newSession(session, total);
+  const type = b[1], session = dv.getUint32(2), k = dv.getUint32(6);
+  if (!S || S.session !== session || S.k !== k) newSession(session, k);
   if (S.done) { flash("dup"); return; }
   if (type === 1) {
-    if (!S.meta) {
-      const nl = dv.getUint16(25);
-      S.meta = {
-        blobLen: dv.getUint32(10), origLen: dv.getUint32(14), fileCrc: dv.getUint32(18),
-        flags: b[22], chunk: dv.getUint16(23),
-        name: new TextDecoder().decode(b.subarray(27, 27 + nl)) || "received.bin",
-      };
-      flash("hit");
-    } else flash("dup");
+    if (S.meta) { flash("dup"); return; }
+    const nl = dv.getUint16(33);
+    S.meta = {
+      blobLen: dv.getUint32(10), origLen: dv.getUint32(14), fileCrc: dv.getUint32(18),
+      flags: b[22], chunk: dv.getUint16(23),
+      name: new TextDecoder().decode(b.subarray(35, 35 + nl)) || "received.bin",
+    };
+    S.dec.setParams(dv.getUint32(25), dv.getUint32(29));
+    flash("hit");
   } else if (type === 2) {
-    const idx = dv.getUint32(10);
-    if (idx >= S.total) return;
-    if (!S.chunks[idx]) {
-      S.chunks[idx] = b.slice(14, b.length - 4);
-      S.got++;
-      markGrid(idx);
-      flash("hit");
-    } else flash("dup");
+    if (S.dec.add(dv.getUint32(10), b.slice(14, b.length - 4))) { S.frames++; flash("hit"); }
+    else flash("dup");
   }
   updateUI();
-  if (S.meta && S.got === S.total) finish();
+  if (S.meta && S.dec.solved === S.k) finish();
 }
 
 async function finish() {
@@ -174,8 +285,9 @@ async function finish() {
   S.done = true;
   const m = S.meta;
   try {
-    let blob = new Uint8Array(m.blobLen), o = 0;
-    for (const c of S.chunks) { const n = Math.min(c.length, m.blobLen - o); blob.set(c.subarray(0, n), o); o += n; }
+    const blob = new Uint8Array(m.blobLen);
+    let o = 0;
+    for (const c of S.dec.blocks) { const n = Math.min(c.length, m.blobLen - o); blob.set(c.subarray(0, n), o); o += n; }
     if (o !== m.blobLen) throw new Error("長度不符");
     let data = blob;
     if (m.flags & 1) {
@@ -189,11 +301,11 @@ async function finish() {
     S.file = file;
     S.url = URL.createObjectURL(file);
     const secs = ((performance.now() - S.start) / 1000).toFixed(1);
-    $("doneMsg").innerHTML = `✅ 完成：<b></b><br>${fmt(m.origLen)} bytes，CRC32 ${hex(m.fileCrc)} 正確，用時 ${secs} 秒`;
+    $("doneMsg").innerHTML = `✅ 完成：<b></b><br>${fmt(m.origLen)} bytes，CRC32 ${hex(m.fileCrc)} 正確，用時 ${secs} 秒，收了 ${S.frames} 張（${(S.frames / S.k).toFixed(2)}×K）`;
     $("doneMsg").querySelector("b").textContent = m.name;
     $("share").hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
     $("done").style.display = "block";
-    window.__received = data;  // 方便除錯 / 自動測試
+    window.__received = data;  // handy for debugging and automated tests
     stopCamera();
   } catch (e) {
     $("err").textContent = "組合失敗：" + e.message;
@@ -208,7 +320,7 @@ $("save").onclick = () => {
   document.body.appendChild(a); a.click(); a.remove();
 };
 $("share").onclick = () => navigator.share({ files: [S.file], title: S.meta.name }).catch(() => {});
-$("reset").onclick = () => { S = null; lastText = ""; initGrid(); updateUI(); $("done").style.display = "none"; $("err").textContent = ""; };
+$("reset").onclick = () => { S = null; lastText = ""; initGrid(); updateUI(true); $("done").style.display = "none"; $("err").textContent = ""; };
 
 // ---------- UI ----------
 const fmt = n => n.toLocaleString();
@@ -219,32 +331,21 @@ function flash(cls) {
   clearTimeout(flashTimer);
   flashTimer = setTimeout(() => frameEl.className = "", 120);
 }
-function ranges(S) {
-  const out = []; let a = -1;
-  for (let i = 0; i <= S.total; i++) {
-    const miss = i < S.total && !S.chunks[i];
-    if (miss && a < 0) a = i;
-    if (!miss && a >= 0) { out.push(a + 1 === i ? `${i}` : `${a + 1}-${i}`); a = -1; }
-  }
-  return out.join(",");
-}
+
 let lastUI = 0;
 function updateUI(force) {
   const now = performance.now();
   if (!force && now - lastUI < 200) { clearTimeout(updateUI.t); updateUI.t = setTimeout(() => updateUI(true), 200); return; }
   lastUI = now;
-  if (!S) { $("info").textContent = "尚未收到資料"; $("fill").style.width = "0"; $("stats").textContent = statLine(); $("missingBox").hidden = true; return; }
-  const m = S.meta;
+  if (!S) { $("info").textContent = "尚未收到資料"; $("fill").style.width = $("recv").style.width = "0"; $("stats").textContent = statLine(); return; }
+  const m = S.meta, solved = S.dec.solved;
   $("info").textContent = m
     ? `${m.name}　${fmt(m.origLen)} bytes${m.flags & 1 ? "（壓縮傳送 " + fmt(m.blobLen) + "）" : ""}`
     : `session ${hex(S.session)}（等待檔案資訊…）`;
-  $("fill").style.width = (100 * S.got / S.total) + "%";
-  const el = (now - S.start) / 1000, rate = S.got / Math.max(el, 0.001);
-  const eta = rate > 0 ? Math.ceil((S.total - S.got) / rate) : "?";
-  $("stats").textContent = `${S.got} / ${S.total} 張（${(100 * S.got / S.total).toFixed(1)}%）　${rate.toFixed(1)} 張/秒　剩約 ${S.done ? 0 : eta} 秒　` + statLine();
-  const miss = S.total - S.got;
-  $("missingBox").hidden = !(miss > 0 && S.got > 0);
-  if (miss > 0) { const r = ranges(S); $("missing").textContent = r.length > 400 ? r.slice(0, 400) + "…" : r; }
+  $("fill").style.width = (100 * solved / S.k) + "%";
+  $("recv").style.width = Math.min(100, 100 * S.frames / S.k) + "%";
+  const el = (now - S.start) / 1000, rate = S.frames / Math.max(el, 0.001);
+  $("stats").textContent = `解出 ${solved} / ${S.k} 塊（${(100 * solved / S.k).toFixed(1)}%）　收到 ${S.frames} 張（${(S.frames / S.k).toFixed(2)}×K）　${rate.toFixed(1)} 張/秒　` + statLine();
 }
 function statLine() {
   const el = (performance.now() - t0) / 1000;
@@ -252,28 +353,26 @@ function statLine() {
 }
 setInterval(() => scanning && updateUI(), 1000);
 
-// 每格代表一張，綠色 = 已收到
+// One cell per source block; green = solved.
 const grid = $("grid"), gctx = grid.getContext("2d");
 let G = null;
 function initGrid() {
-  if (!S) { grid.height = 12; gctx.clearRect(0, 0, grid.width, grid.height); return; }
-  const cols = Math.min(S.total, Math.max(10, Math.ceil(Math.sqrt(S.total * 6))));
+  if (!S) { grid.height = 12; gctx.clearRect(0, 0, grid.width, grid.height); G = null; return; }
+  const cols = Math.min(S.k, Math.max(10, Math.ceil(Math.sqrt(S.k * 6))));
   const cell = Math.min(24, Math.max(1, Math.floor(600 / cols)));
-  const rows = Math.ceil(S.total / cols);
+  const rows = Math.ceil(S.k / cols);
   grid.width = cols * cell; grid.height = rows * cell;
   G = { cols, cell };
   gctx.fillStyle = "#3a3a3a";
-  for (let i = 0; i < S.total; i++) drawCell(i);
-  gctx.fillStyle = "#3ddc84";
-  S.chunks.forEach((c, i) => c && drawCell(i));
+  for (let i = 0; i < S.k; i++) drawCell(i);
 }
 function drawCell(i) {
   const { cols, cell } = G, g = cell > 3 ? 1 : 0;
   gctx.fillRect((i % cols) * cell, Math.floor(i / cols) * cell, cell - g, cell - g);
 }
-function markGrid(i) { gctx.fillStyle = "#3ddc84"; drawCell(i); }
+function markGrid(i) { if (!G) return; gctx.fillStyle = "#3ddc84"; drawCell(i); }
 
-// ---------- 相機與解碼 ----------
+// ---------- Camera and QR decoding ----------
 let stream = null, scanning = false, detector = null, decoder = "jsqr", wakeLock = null;
 const work = document.createElement("canvas");
 const wctx = work.getContext("2d", { willReadFrequently: true });
@@ -305,10 +404,10 @@ async function startCamera() {
   stopCamera();
   await setupDecoder();
   const id = $("cam").value;
-  const video_c = { width: { ideal: 1920 }, height: { ideal: 1080 } };
-  if (id) video_c.deviceId = { exact: id }; else video_c.facingMode = { ideal: "environment" };
+  const constraints = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  if (id) constraints.deviceId = { exact: id }; else constraints.facingMode = { ideal: "environment" };
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: video_c, audio: false });
+    stream = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
   } catch (e) { $("err").textContent = "無法開啟相機：" + e.message; return; }
   const track = stream.getVideoTracks()[0];
   try { await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch (e) {}
@@ -317,7 +416,7 @@ async function startCamera() {
   $("hint").hidden = true;
   $("start").textContent = "停止";
   scanning = true;
-  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) {}
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) {}  // keep the screen on
   listCameras();
   loop();
 }
@@ -340,6 +439,7 @@ async function loop() {
         const codes = await detector.detect(video);
         for (const c of codes) handleText(c.rawValue);
       } else {
+        // jsQR: decode a centered square crop, scaled down for speed
         const vw = video.videoWidth, vh = video.videoHeight, side = Math.min(vw, vh);
         const T = Math.min(side, +$("res").value);
         if (work.width !== T) { work.width = T; work.height = T; }
@@ -351,7 +451,7 @@ async function loop() {
       scans++;
     } catch (e) { console.warn(e); }
   }
-  // BarcodeDetector 很快 → 每個 animation frame 都解；jsQR 較重 → 讓出主執行緒
+  // BarcodeDetector is fast: run every animation frame. jsQR is heavier: yield between runs.
   if (decoder === "bd") requestAnimationFrame(loop); else setTimeout(loop, 0);
 }
 
@@ -363,10 +463,11 @@ document.addEventListener("visibilitychange", async () => {
     try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) {}
   }
 });
+window.__lt = { prng, degreeCdf, ltIndices, handleText };   // hooks for tests and debugging
 updateUI(true);
 })();
 </script>
-<!-- jsQR 1.4.0 — https://github.com/cozmo/jsQR — Apache License 2.0 -->
+<!-- jsQR 1.4.0 - https://github.com/cozmo/jsQR - Apache License 2.0 -->
 <script>
 (function webpackUniversalModuleDefinition(root, factory) {
 	if(typeof exports === 'object' && typeof module === 'object')
