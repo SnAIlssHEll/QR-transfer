@@ -9,6 +9,7 @@ QR code 編碼器（Reed-Solomon、遮罩、格式資訊…）全部以純 Pytho
 用法：
     python3 qrsend.py 檔案                 # 開視窗循環播放
     python3 qrsend.py 檔案 -v 15 -e M -f 8 # 指定 QR 版本 / 糾錯等級 / 每秒張數
+    python3 qrsend.py 檔案 --browser       # 改用瀏覽器播放（Mac 內建 Python 的 Tk 壞掉時會自動使用）
     python3 qrsend.py 檔案 --export out/   # 不開視窗，把每一張輸出成 PNG
 
 視窗快捷鍵：
@@ -510,10 +511,7 @@ class Player:
             scale = max(2, int(min(sh * 0.78, sw * 0.9) // n))
         self.scale = scale
 
-        info = "%s   %s bytes%s   |   %d 張 × %d bytes   |   QR v%d-%s" % (
-            tr.name, format(tr.orig_len, ","),
-            " (zlib→%s)" % format(len(tr.blob), ",") if tr.flags & FLAG_ZLIB else "",
-            tr.total, tr.chunk, tr.ver, ECL_NAMES[tr.ecl])
+        info = _info_line(tr)
         tk.Label(root, text=info, bg="white", font=("TkDefaultFont", 11)).pack(pady=(6, 0))
         self.canvas = tk.Canvas(root, bg="white", highlightthickness=0, width=n * scale, height=n * scale)
         self.canvas.pack(expand=True)
@@ -653,7 +651,109 @@ class Player:
 
 
 # ===========================================================================
-# 6. main
+# 6. 瀏覽器播放（--browser；Mac 內建 Python 的 Tk 壞掉時自動使用）
+#    產生一個獨立 HTML 檔，用瀏覽器開啟播放，同樣不需安裝任何套件
+# ===========================================================================
+
+_PLAYER_HTML = """<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>QR 傳送 — __TITLE__</title>
+<style>
+ html,body{margin:0;height:100%;background:#fff;color:#222;font:14px system-ui,-apple-system,"PingFang TC",sans-serif}
+ body{display:flex;flex-direction:column;align-items:center}
+ #info{margin:6px 0 0} canvas{flex:none;margin:auto}
+ #bar{display:flex;gap:10px;align-items:center;padding:6px 10px;width:100%;box-sizing:border-box}
+ #st{font:14px ui-monospace,Menlo,monospace;min-width:19em} #help{margin-left:auto;color:#777}
+</style></head><body>
+<div id="info"></div><canvas id="c"></canvas>
+<div id="bar"><span id="st"></span>只播放(例 3,7,10-15)：<input id="only" size="28">
+<button id="ap">套用</button><button id="all">全部</button>
+<span id="help">空白=暫停 ←→=逐張 ↑↓=速度 +/-=大小 F=全螢幕</span></div>
+<script>
+const D=__DATA__;
+const size=D.size,B=4,n=size+2*B,nb=Math.ceil(size/8);
+const frames=D.frames.map(s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0)));
+const cv=document.getElementById("c"),ctx=cv.getContext("2d"),st=document.getElementById("st");
+document.getElementById("info").textContent=D.info;
+let fps=D.fps,scale=D.scale,paused=false,pos=0,only=null,seq=[];
+function schedule(){const ids=only?[...only].sort((a,b)=>a-b):[...Array(D.total).keys()];seq=[];
+ ids.forEach((f,k)=>{if(k%20===0)seq.push(-1);seq.push(f);});pos=0;}
+function autoScale(){return Math.max(2,Math.floor(Math.min(innerHeight-80,innerWidth-20)/n));}
+function draw(){const fid=seq[pos%seq.length],f=frames[fid+1],px=n*scale;
+ if(cv.width!==px){cv.width=cv.height=px;}
+ ctx.fillStyle="#fff";ctx.fillRect(0,0,px,px);ctx.fillStyle="#000";
+ for(let y=0;y<size;y++)for(let x=0;x<size;x++)
+  if(f[y*nb+(x>>3)]&(0x80>>(x&7)))ctx.fillRect((x+B)*scale,(y+B)*scale,scale,scale);
+ st.textContent=(paused?"⏸ ":"▶ ")+(fid<0?"META":(fid+1)+"/"+D.total).padEnd(11)+fps.toFixed(1)+" fps"+(only?"  [只播 "+only.size+" 張]":"");}
+let next=performance.now();
+function tick(t){if(!paused&&t>=next){pos=(pos+1)%seq.length;draw();next=Math.max(next+1000/fps,t);}requestAnimationFrame(tick);}
+function parse(s){s=s.trim();if(!s)return null;const o=new Set();
+ for(const p of s.split(/[,\\s]+/)){if(!p)continue;const m=p.match(/^(\\d+)(?:-(\\d+))?$/);if(!m)throw 0;
+  const a=+m[1],b=m[2]?+m[2]:a;for(let i=Math.max(1,a);i<=Math.min(D.total,b);i++)o.add(i-1);}
+ return o.size?o:null;}
+const inp=document.getElementById("only");
+function apply(){try{only=parse(inp.value);}catch(e){inp.value="格式錯誤";return;}schedule();draw();inp.blur();}
+document.getElementById("ap").onclick=apply;
+document.getElementById("all").onclick=()=>{inp.value="";apply();};
+inp.onkeydown=e=>{if(e.key==="Enter")apply();};
+addEventListener("keydown",e=>{if(e.target===inp)return;const k=e.key;
+ if(k===" "){paused=!paused;next=performance.now();}
+ else if(k==="ArrowRight"||k==="ArrowLeft"){paused=true;pos=(pos+(k==="ArrowRight"?1:seq.length-1))%seq.length;}
+ else if(k==="ArrowUp")fps=Math.min(60,fps*1.25);else if(k==="ArrowDown")fps=Math.max(0.5,fps/1.25);
+ else if(k==="+"||k==="=")scale++;else if(k==="-")scale=Math.max(1,scale-1);
+ else if(k==="f"||k==="F"){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();}
+ else return;e.preventDefault();draw();});
+addEventListener("resize",()=>{if(!D.fixedScale){scale=autoScale();draw();}});
+if(!scale)scale=autoScale();schedule();draw();requestAnimationFrame(tick);
+</script></body></html>
+"""
+
+
+def export_html(tr, path, fps, scale, mask):
+    import base64
+    import json
+    size = tr.ver * 4 + 17
+    nb = (size + 7) // 8
+    shift = nb * 8 - size
+    frames = []
+    ids = [-1] + list(range(tr.total))
+    for k, fid in enumerate(ids):
+        rows = tr.qr(fid, mask)
+        b = b"".join((r << shift).to_bytes(nb, "big") for r in rows)
+        frames.append(base64.b64encode(b).decode("ascii"))
+        if k % 20 == 0 or k == len(ids) - 1:
+            print("\r產生 QR %d/%d" % (k + 1, len(ids)), end="", flush=True)
+    print()
+    data = {
+        "size": size, "total": tr.total, "fps": fps, "scale": scale, "fixedScale": bool(scale),
+        "frames": frames, "info": _info_line(tr),
+    }
+    title = tr.name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    js = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    html = _PLAYER_HTML.replace("__TITLE__", title).replace("__DATA__", js)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+
+
+def _info_line(tr):
+    return "%s   %s bytes%s   |   %d 張 × %d bytes   |   QR v%d-%s" % (
+        tr.name, format(tr.orig_len, ","),
+        " (zlib→%s)" % format(len(tr.blob), ",") if tr.flags & FLAG_ZLIB else "",
+        tr.total, tr.chunk, tr.ver, ECL_NAMES[tr.ecl])
+
+
+def tk_problem():
+    """回傳 None 表示 tkinter 可用；否則回傳原因。"""
+    try:
+        import tkinter
+    except ImportError:
+        return "這個 Python 沒有 tkinter"
+    if sys.platform == "darwin" and tkinter.TkVersion < 8.6:
+        return "這個 Python 使用 macOS 內建、已停止維護的 Tk %s，視窗會是一片空白" % tkinter.TkVersion
+    return None
+
+
+# ===========================================================================
+# 7. main
 # ===========================================================================
 
 def main():
@@ -666,6 +766,10 @@ def main():
     ap.add_argument("--mask", type=int, default=None, choices=range(8), help="固定遮罩（預設自動挑最佳）")
     ap.add_argument("--no-compress", action="store_true", help="不要先用 zlib 壓縮")
     ap.add_argument("--export", metavar="DIR", help="不開視窗，把一輪所有畫面輸出成 PNG 到 DIR")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--browser", nargs="?", const="", metavar="HTML",
+                   help="改用瀏覽器播放：產生 HTML 檔並自動開啟（可指定輸出路徑）")
+    g.add_argument("--tk", action="store_true", help="強制使用 tkinter 視窗（略過 Tk 檢查）")
     a = ap.parse_args()
     if not 1 <= a.version <= 40:
         ap.error("版本需介於 1 到 40")
@@ -687,10 +791,22 @@ def main():
         print("\n完成：", a.export)
         return
 
-    try:
-        import tkinter  # noqa: F401
-    except ImportError:
-        sys.exit("找不到 tkinter。請安裝含 Tk 的 Python（Linux: apt install python3-tk），或改用 --export 輸出 PNG。")
+    use_browser = a.browser is not None
+    if not use_browser and not a.tk:
+        why = tk_problem()
+        if why:
+            print("注意：%s，改用瀏覽器播放。（想用視窗版請安裝 python.org 的 Python）" % why)
+            use_browser = True
+    if use_browser:
+        import tempfile
+        import webbrowser
+        path = a.browser or os.path.join(tempfile.gettempdir(), "qrsend_%08X.html" % tr.session)
+        export_html(tr, path, a.fps, a.scale, a.mask)
+        path = os.path.abspath(path)
+        print("已產生播放頁：", path)
+        if not webbrowser.open("file://" + path):
+            print("無法自動開啟瀏覽器，請手動用瀏覽器開啟上面的檔案。")
+        return
     Player(tr, a.fps, a.scale, a.mask).run()
 
 

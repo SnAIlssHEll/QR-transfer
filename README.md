@@ -21,6 +21,7 @@
 ```bash
 python3 qrsend.py 檔案.zip                  # 預設 QR v20-M、每秒 5 張
 python3 qrsend.py 檔案.zip -v 25 -e L -f 8  # 較密、較快（要手機跟得上）
+python3 qrsend.py 檔案.zip --browser        # 改用瀏覽器播放（不需要 Tk）
 python3 qrsend.py 檔案.zip --export out/    # 不開視窗，把每張輸出成 PNG
 ```
 
@@ -36,7 +37,12 @@ python3 qrsend.py 檔案.zip --export out/    # 不開視窗，把每張輸出�
 
 **只重播缺少的張數**：手機頁面會列出缺少的編號（例如 `12,40-43`），把它輸入視窗下方「只播放」欄位按 Enter，就只循環播放這幾張。按「全部」恢復播放全部。
 
-需求：Python 3.6+，要有 tkinter。Windows 和 macOS 的 python.org 安裝版已內建；Linux 可能要 `apt install python3-tk`。沒有 Tk 時可以用 `--export` 輸出 PNG，再用任何看圖軟體播放。
+需求：Python 3.6+。有兩種播放方式：
+
+- **tkinter 視窗**（預設）：Windows 和 macOS 的 python.org 安裝版已內建 Tk；Linux 可能要 `apt install python3-tk`。
+- **瀏覽器**（`--browser`）：產生一個 HTML 播放頁並自動用瀏覽器開啟，操作方式和視窗版相同，完全不需要 Tk。
+
+沒有 tkinter，或是 macOS 內建的 `/usr/bin/python3`（附的是已停止維護的 Tk 8.5，視窗會一片空白）時，會自動改用瀏覽器播放。加 `--tk` 可以強制使用視窗版。
 
 ## 接收端
 
