@@ -18,6 +18,8 @@ Usage:
     python3 qrsend.py FILE -v 15 -e M -f 8  # QR version / ECC level / frames per second
     python3 qrsend.py FILE --browser        # play in a web browser instead of tkinter
     python3 qrsend.py FILE --export out/    # write frames as PNG files, no window
+    python3 qrsend.py --list-html           # list browser players left in the temp folder
+    python3 qrsend.py --clean-html          # delete them
 
 Window keys:
     Space  pause / resume       Left/Right  previous / next frame (pauses)
@@ -31,6 +33,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -830,6 +833,71 @@ def export_html(tr, path, fps, scale, mask, repair):
     return n_data
 
 
+# Default location of generated browser players: the system temp folder
+# (on macOS, $TMPDIR), named qrsend_<session>.html.
+_PLAYER_RE = re.compile(r"^qrsend_[0-9A-F]{8}\.html$")
+
+
+def player_path(session):
+    return os.path.join(tempfile.gettempdir(), "qrsend_%08X.html" % session)
+
+
+def find_players():
+    """Generated players in the temp folder, oldest first."""
+    d = tempfile.gettempdir()
+    try:
+        names = [n for n in os.listdir(d) if _PLAYER_RE.match(n)]
+    except OSError:
+        return []
+    paths = [os.path.join(d, n) for n in names]
+    return sorted(paths, key=lambda p: os.path.getmtime(p))
+
+
+def _player_source(path):
+    """Name of the file a player was generated from, read from its <title>."""
+    import html
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(4096)
+    except OSError:
+        return "?"
+    m = re.search(r"<title>QR 傳送 — (.*?)</title>", head)
+    return html.unescape(m.group(1)) if m else "?"
+
+
+def list_players():
+    paths = find_players()
+    print("暫存資料夾：%s" % tempfile.gettempdir())
+    if not paths:
+        print("沒有已產生的 HTML 播放頁。")
+        return
+    total = 0
+    for p in paths:
+        size = os.path.getsize(p)
+        total += size
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+        print("  %s  %10s bytes  %s  ← %s" % (when, format(size, ","), os.path.basename(p), _player_source(p)))
+    print("共 %d 個，%s bytes。用 --clean-html 刪除。" % (len(paths), format(total, ",")))
+    print("（用 --browser 檔名.html 指定位置產生的檔案不在這裡，需要自行刪除）")
+
+
+def clean_players():
+    paths = find_players()
+    if not paths:
+        print("沒有已產生的 HTML 播放頁，不需要刪除。（暫存資料夾：%s）" % tempfile.gettempdir())
+        return
+    removed = 0
+    for p in paths:
+        source = _player_source(p)
+        try:
+            os.remove(p)
+            removed += 1
+            print("已刪除 %s  ← %s" % (p, source))
+        except OSError as e:
+            print("無法刪除 %s：%s" % (p, e))
+    print("共刪除 %d 個。" % removed)
+
+
 def tk_problem():
     """None if tkinter is usable, otherwise the reason (shown to the user)."""
     try:
@@ -848,7 +916,7 @@ def tk_problem():
 
 def main():
     ap = argparse.ArgumentParser(description="把檔案轉成連續播放的 QR code（LT 噴泉碼，純 Python）")
-    ap.add_argument("file")
+    ap.add_argument("file", nargs="?", help="要傳送的檔案")
     ap.add_argument("-v", "--version", type=int, default=20, help="QR 版本 1-40（越大一張越多資料，但越難讀；預設 20）")
     ap.add_argument("-e", "--ecc", default="M", choices=list("LMQH"), help="糾錯等級（預設 M）")
     ap.add_argument("-f", "--fps", type=float, default=5, help="每秒張數（預設 5）")
@@ -862,7 +930,17 @@ def main():
     g.add_argument("--browser", nargs="?", const="", metavar="HTML",
                    help="改用瀏覽器播放：產生 HTML 檔並自動開啟（可指定輸出路徑）")
     g.add_argument("--tk", action="store_true", help="強制使用 tkinter 視窗（略過 Tk 檢查）")
+    ap.add_argument("--list-html", action="store_true", help="列出暫存資料夾中已產生的 HTML 播放頁")
+    ap.add_argument("--clean-html", action="store_true", help="刪除暫存資料夾中已產生的 HTML 播放頁")
     a = ap.parse_args()
+    if a.list_html or a.clean_html:
+        if a.list_html:
+            list_players()
+        if a.clean_html:
+            clean_players()
+        return
+    if not a.file:
+        ap.error("請指定要傳送的檔案")
     if not 1 <= a.version <= 40:
         ap.error("版本需介於 1 到 40")
     if a.repair < 0:
@@ -894,9 +972,8 @@ def main():
             print("注意：%s，改用瀏覽器播放。（想用視窗版請安裝 python.org 的 Python）" % why)
             use_browser = True
     if use_browser:
-        import tempfile
         import webbrowser
-        path = a.browser or os.path.join(tempfile.gettempdir(), "qrsend_%08X.html" % tr.session)
+        path = a.browser or player_path(tr.session)
         n_data = export_html(tr, path, a.fps, a.scale, a.mask, a.repair)
         path = os.path.abspath(path)
         print("已產生播放頁（%d 張原始 + %d 張噴泉碼，循環播放）：%s" % (tr.k, n_data - tr.k, path))

@@ -23,6 +23,8 @@ python3 qrsend.py file.zip                   # defaults: QR version 20, ECC leve
 python3 qrsend.py file.zip -v 25 -e L -f 8   # denser and faster (the phone must keep up)
 python3 qrsend.py file.zip --browser         # play in a web browser instead of tkinter
 python3 qrsend.py file.zip --export out/     # write the frames as PNG files, no window
+python3 qrsend.py --list-html                # list browser players left in the temp folder
+python3 qrsend.py --clean-html               # delete them
 ```
 
 | Option | Default | Description |
@@ -35,6 +37,8 @@ python3 qrsend.py file.zip --export out/     # write the frames as PNG files, no
 | `--no-compress` | | Skip zlib compression (for browsers without `DecompressionStream`, such as iOS Safari before 16.4) |
 | `--browser [HTML]` | | Generate an HTML player and open it in the default browser |
 | `--tk` | | Force the tkinter window, skipping the Tk check |
+| `--list-html` | | List generated browser players in the temp folder, with the file each one was made from |
+| `--clean-html` | | Delete generated browser players from the temp folder |
 
 Window keys: `Space` pause, `←/→` step, `↑/↓` speed, `+/-` zoom, `F` fullscreen, `Esc` quit. The browser player uses the same keys.
 
@@ -44,6 +48,8 @@ Python 3.6 or later. There are two ways to play the stream:
 
 - **tkinter window** (default). The python.org installers for Windows and macOS include Tk. On Linux you may need `apt install python3-tk`.
 - **Web browser** (`--browser`). Writes a standalone HTML player and opens it. No Tk needed.
+
+The browser player is written to the system temp folder (`$TMPDIR` on macOS) as `qrsend_<session>.html`. It contains the whole file, so delete it with `--clean-html` after sending anything sensitive. Players written to a path given with `--browser PATH` are not tracked and must be deleted by hand.
 
 The sender switches to the browser player automatically when tkinter is missing, or when it runs on macOS's bundled `/usr/bin/python3`. That Python ships the deprecated Tk 8.5, which draws blank windows on current macOS.
 
