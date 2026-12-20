@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-Hant">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#111">
-<title>QR 檔案接收器</title>
+<title>QR File Receiver</title>
 <!--
   Receiver side of the QR file transfer (see qrsend.py).
   Reads an animated QR stream with the camera, decodes the LT fountain code
@@ -43,29 +43,29 @@
 </head>
 <body>
 <main>
-  <h1>📷 QR 檔案接收器</h1>
+  <h1>📷 QR File Receiver</h1>
   <div id="view">
     <video id="video" playsinline muted></video>
     <div id="frame"></div>
-    <div id="hint">按「開始掃描」，把鏡頭對準電腦上播放的 QR code</div>
+    <div id="hint">Tap “Start scanning” and point the camera at the QR codes playing on the computer</div>
   </div>
 
   <div class="row">
-    <button id="start" class="primary">開始掃描</button>
-    <select id="cam" title="相機"><option value="">後鏡頭</option></select>
-    <select id="dec" title="解碼器">
-      <option value="auto">解碼：自動</option>
-      <option value="jsqr">解碼：jsQR</option>
+    <button id="start" class="primary">Start scanning</button>
+    <select id="cam" title="Camera"><option value="">Rear camera</option></select>
+    <select id="dec" title="Decoder">
+      <option value="auto">Decoder: auto</option>
+      <option value="jsqr">Decoder: jsQR</option>
     </select>
-    <select id="res" title="jsQR 解析度">
+    <select id="res" title="jsQR resolution">
       <option value="640">640px</option>
       <option value="800" selected>800px</option>
       <option value="1080">1080px</option>
     </select>
-    <button id="reset">重置</button>
+    <button id="reset">Reset</button>
   </div>
 
-  <div id="info">尚未收到資料</div>
+  <div id="info">No data received yet</div>
   <div class="bar"><div id="recv"></div><div id="fill"></div></div>
   <div id="stats"></div>
   <canvas id="grid" width="600" height="12"></canvas>
@@ -73,17 +73,17 @@
   <div id="done">
     <div id="doneMsg"></div>
     <div class="row">
-      <button id="save" class="go">儲存檔案</button>
-      <button id="share">分享…</button>
+      <button id="save" class="go">Save file</button>
+      <button id="share">Share…</button>
     </div>
   </div>
   <div id="err"></div>
 
   <details>
-    <summary>說明</summary>
-    <p>電腦端執行 <code>python3 qrsend.py 檔案</code> 會連續播放 QR code：前面是原始資料塊，之後是用 LT 噴泉碼混合過的張數。本頁不需要收到特定哪幾張，只要收到略多於總塊數的「任意」張數，就能解出所有資料塊。全部解出並通過 CRC32 驗證後即可儲存。</p>
-    <p>進度條：亮綠色是已解出的資料塊，暗綠色是已收到的不重複張數。噴泉碼常常在最後一刻一次解出一大批，所以亮綠色可能會突然跳到底。</p>
-    <p>此頁需要 HTTPS（或 localhost）才能使用相機。中途關掉頁面會失去進度；同一檔案以相同參數重新播放時，只要本頁沒關，進度都會保留。</p>
+    <summary>Help</summary>
+    <p>On the computer, <code>python3 qrsend.py FILE</code> plays a continuous stream of QR codes: first the source blocks, then frames mixed with an LT fountain code. This page does not need any particular frames: <em>any</em> set of slightly more frames than there are blocks is enough to solve every block. Once all blocks are solved and the CRC32 check passes, you can save the file.</p>
+    <p>Progress bar: bright green is solved blocks, dark green is distinct frames received. A fountain code often solves a large batch at the very end, so the bright green bar may jump straight to 100%.</p>
+    <p>This page needs HTTPS (or localhost) to use the camera. Closing the page loses all progress; if the same file is replayed with the same options, progress is kept as long as this page stays open.</p>
   </details>
 </main>
 
@@ -288,27 +288,27 @@ async function finish() {
     const blob = new Uint8Array(m.blobLen);
     let o = 0;
     for (const c of S.dec.blocks) { const n = Math.min(c.length, m.blobLen - o); blob.set(c.subarray(0, n), o); o += n; }
-    if (o !== m.blobLen) throw new Error("長度不符");
+    if (o !== m.blobLen) throw new Error("length mismatch");
     let data = blob;
     if (m.flags & 1) {
-      if (typeof DecompressionStream === "undefined") throw new Error("此瀏覽器不支援 DecompressionStream，請在電腦端加 --no-compress 重新播放");
+      if (typeof DecompressionStream === "undefined") throw new Error("this browser does not support DecompressionStream; replay on the computer with --no-compress");
       const ds = new Blob([blob]).stream().pipeThrough(new DecompressionStream("deflate"));
       data = new Uint8Array(await new Response(ds).arrayBuffer());
     }
-    if (data.length !== m.origLen) throw new Error("解壓後長度不符");
-    if (crc32(data) !== m.fileCrc) throw new Error("檔案 CRC32 驗證失敗");
+    if (data.length !== m.origLen) throw new Error("length mismatch after decompression");
+    if (crc32(data) !== m.fileCrc) throw new Error("file CRC32 check failed");
     const file = new File([data], m.name, { type: "application/octet-stream" });
     S.file = file;
     S.url = URL.createObjectURL(file);
     const secs = ((performance.now() - S.start) / 1000).toFixed(1);
-    $("doneMsg").innerHTML = `✅ 完成：<b></b><br>${fmt(m.origLen)} bytes，CRC32 ${hex(m.fileCrc)} 正確，用時 ${secs} 秒，收了 ${S.frames} 張（${(S.frames / S.k).toFixed(2)}×K）`;
+    $("doneMsg").innerHTML = `✅ Done: <b></b><br>${fmt(m.origLen)} bytes, CRC32 ${hex(m.fileCrc)} OK, ${secs} s, ${S.frames} frames received (${(S.frames / S.k).toFixed(2)}×K)`;
     $("doneMsg").querySelector("b").textContent = m.name;
     $("share").hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
     $("done").style.display = "block";
     window.__received = data;  // handy for debugging and automated tests
     stopCamera();
   } catch (e) {
-    $("err").textContent = "組合失敗：" + e.message;
+    $("err").textContent = "Assembly failed: " + e.message;
     S.done = false;
   }
   updateUI(true);
@@ -337,19 +337,19 @@ function updateUI(force) {
   const now = performance.now();
   if (!force && now - lastUI < 200) { clearTimeout(updateUI.t); updateUI.t = setTimeout(() => updateUI(true), 200); return; }
   lastUI = now;
-  if (!S) { $("info").textContent = "尚未收到資料"; $("fill").style.width = $("recv").style.width = "0"; $("stats").textContent = statLine(); return; }
+  if (!S) { $("info").textContent = "No data received yet"; $("fill").style.width = $("recv").style.width = "0"; $("stats").textContent = statLine(); return; }
   const m = S.meta, solved = S.dec.solved;
   $("info").textContent = m
-    ? `${m.name}　${fmt(m.origLen)} bytes${m.flags & 1 ? "（壓縮傳送 " + fmt(m.blobLen) + "）" : ""}`
-    : `session ${hex(S.session)}（等待檔案資訊…）`;
+    ? `${m.name}  ${fmt(m.origLen)} bytes${m.flags & 1 ? " (sent compressed: " + fmt(m.blobLen) + ")" : ""}`
+    : `session ${hex(S.session)} (waiting for file info…)`;
   $("fill").style.width = (100 * solved / S.k) + "%";
   $("recv").style.width = Math.min(100, 100 * S.frames / S.k) + "%";
   const el = (now - S.start) / 1000, rate = S.frames / Math.max(el, 0.001);
-  $("stats").textContent = `解出 ${solved} / ${S.k} 塊（${(100 * solved / S.k).toFixed(1)}%）　收到 ${S.frames} 張（${(S.frames / S.k).toFixed(2)}×K）　${rate.toFixed(1)} 張/秒　` + statLine();
+  $("stats").textContent = `Solved ${solved} / ${S.k} blocks (${(100 * solved / S.k).toFixed(1)}%)  Received ${S.frames} frames (${(S.frames / S.k).toFixed(2)}×K)  ${rate.toFixed(1)} frames/s  ` + statLine();
 }
 function statLine() {
   const el = (performance.now() - t0) / 1000;
-  return `掃描 ${(scans / el).toFixed(1)}/s　${decoder === "bd" ? "BarcodeDetector" : "jsQR"}`;
+  return `Scans ${(scans / el).toFixed(1)}/s  ${decoder === "bd" ? "BarcodeDetector" : "jsQR"}`;
 }
 setInterval(() => scanning && updateUI(), 1000);
 
@@ -391,16 +391,16 @@ async function listCameras() {
   try {
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "videoinput");
     const sel = $("cam"), cur = sel.value;
-    sel.innerHTML = '<option value="">後鏡頭（預設）</option>';
-    devs.forEach((d, i) => { const o = document.createElement("option"); o.value = d.deviceId; o.textContent = d.label || `相機 ${i + 1}`; sel.appendChild(o); });
+    sel.innerHTML = '<option value="">Rear camera (default)</option>';
+    devs.forEach((d, i) => { const o = document.createElement("option"); o.value = d.deviceId; o.textContent = d.label || `Camera ${i + 1}`; sel.appendChild(o); });
     sel.value = cur;
   } catch (e) {}
 }
 
 async function startCamera() {
   $("err").textContent = "";
-  if (!window.isSecureContext) { $("err").textContent = "這個網頁不是 HTTPS，瀏覽器不允許使用相機。請用 HTTPS 網址開啟本頁。"; return; }
-  if (!navigator.mediaDevices?.getUserMedia) { $("err").textContent = "此瀏覽器不支援相機存取。"; return; }
+  if (!window.isSecureContext) { $("err").textContent = "This page is not served over HTTPS, so the browser will not allow camera access. Open it from an HTTPS URL."; return; }
+  if (!navigator.mediaDevices?.getUserMedia) { $("err").textContent = "This browser does not support camera access."; return; }
   stopCamera();
   await setupDecoder();
   const id = $("cam").value;
@@ -408,13 +408,13 @@ async function startCamera() {
   if (id) constraints.deviceId = { exact: id }; else constraints.facingMode = { ideal: "environment" };
   try {
     stream = await navigator.mediaDevices.getUserMedia({ video: constraints, audio: false });
-  } catch (e) { $("err").textContent = "無法開啟相機：" + e.message; return; }
+  } catch (e) { $("err").textContent = "Could not open the camera: " + e.message; return; }
   const track = stream.getVideoTracks()[0];
   try { await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch (e) {}
   video.srcObject = stream;
   await video.play().catch(() => {});
   $("hint").hidden = true;
-  $("start").textContent = "停止";
+  $("start").textContent = "Stop";
   scanning = true;
   try { wakeLock = await navigator.wakeLock?.request("screen"); } catch (e) {}  // keep the screen on
   listCameras();
@@ -426,7 +426,7 @@ function stopCamera() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null;
   $("hint").hidden = false;
-  $("start").textContent = "開始掃描";
+  $("start").textContent = "Start scanning";
   try { wakeLock?.release(); } catch (e) {}
   wakeLock = null;
 }

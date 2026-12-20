@@ -61,7 +61,7 @@ Browsers allow camera access only on **HTTPS** pages (or localhost), so `index.h
 - Netlify Drop, Cloudflare Pages or any other static hosting
 - An internal HTTPS server
 
-On the phone: open the URL, tap 「開始掃描」 (Start scanning), allow camera access and point the camera at the screen. When the file is complete, tap 「儲存檔案」 (Save) or 「分享…」 (Share). On iOS, Share can save to the Files app.
+On the phone: open the URL, tap **Start scanning**, allow camera access and point the camera at the screen. When the file is complete, tap **Save file** or **Share…**. On iOS, Share can save to the Files app.
 
 - Android Chrome uses the browser's built-in `BarcodeDetector` (fast). iOS Safari and other browsers fall back to jsQR.
 - Progress bar: bright green is solved blocks, dark green is distinct frames received. With a fountain code the solved count often jumps to 100% at the very end.

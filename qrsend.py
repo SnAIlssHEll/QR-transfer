@@ -509,7 +509,7 @@ class Transfer:
         pkt = chars // 3 * 2 + (1 if chars % 3 == 2 else 0)
         self.chunk = pkt - DATA_OVERHEAD
         if self.chunk < 8:
-            raise SystemExit("QR 版本太小，請用較大的 -v")
+            raise SystemExit("QR version too small; use a larger -v")
         self.k = max(1, (len(blob) + self.chunk - 1) // self.chunk)
         padded = blob + b"\0" * (self.k * self.chunk - len(blob))
         self.blocks = [int.from_bytes(padded[i * self.chunk:(i + 1) * self.chunk], "big")
@@ -598,7 +598,7 @@ def write_png(path, rows, size, scale=4, border=4):
 # ===========================================================================
 
 def _info_line(tr):
-    return "%s   %s bytes%s   |   K=%d 塊 × %d bytes   |   QR v%d-%s   |   LT 噴泉碼" % (
+    return "%s   %s bytes%s   |   K=%d blocks × %d bytes   |   QR v%d-%s   |   LT fountain code" % (
         tr.name, format(tr.orig_len, ","),
         " (zlib→%s)" % format(len(tr.blob), ",") if tr.flags & FLAG_ZLIB else "",
         tr.k, tr.chunk, tr.ver, ECL_NAMES[tr.ecl])
@@ -629,7 +629,7 @@ class Player:
         self.img = None
 
         self.root = root = tk.Tk()
-        root.title("QR 傳送 — %s" % tr.name)
+        root.title("QR Send — %s" % tr.name)
         root.configure(bg="white")
         n = self.size + 2 * self.BORDER
         if scale <= 0:
@@ -646,7 +646,7 @@ class Player:
         bar.pack(fill="x", pady=4)
         self.status = tk.Label(bar, text="", bg="white", font=("TkFixedFont", 11), width=30, anchor="w")
         self.status.pack(side="left", padx=8)
-        tk.Label(bar, text="空白=暫停 ←→=逐張 ↑↓=速度 +/-=大小 F=全螢幕 Esc=結束",
+        tk.Label(bar, text="Space=pause ←→=step ↑↓=speed +/-=size F=fullscreen Esc=quit",
                  bg="white", fg="#666").pack(side="right", padx=8)
 
         root.bind("<space>", lambda e: self.toggle_pause())
@@ -761,7 +761,7 @@ class Player:
 # ===========================================================================
 
 _PLAYER_HTML = """<!DOCTYPE html>
-<html lang="zh-Hant"><head><meta charset="utf-8"><title>QR 傳送 — __TITLE__</title>
+<html lang="en"><head><meta charset="utf-8"><title>QR Send — __TITLE__</title>
 <style>
  html,body{margin:0;height:100%;background:#fff;color:#222;font:14px system-ui,-apple-system,"PingFang TC",sans-serif}
  body{display:flex;flex-direction:column;align-items:center}
@@ -771,7 +771,7 @@ _PLAYER_HTML = """<!DOCTYPE html>
 </style></head><body>
 <div id="info"></div><canvas id="c"></canvas>
 <div id="bar"><span id="st"></span>
-<span id="help">空白=暫停 ←→=逐張 ↑↓=速度 +/-=大小 F=全螢幕</span></div>
+<span id="help">Space=pause ←→=step ↑↓=speed +/-=size F=fullscreen</span></div>
 <script>
 const D=__DATA__;
 const size=D.size,B=4,n=size+2*B,nb=Math.ceil(size/8),EVERY=D.every;
@@ -819,7 +819,7 @@ def export_html(tr, path, fps, scale, mask, repair):
         b = b"".join((r << shift).to_bytes(nb, "big") for r in rows)
         frames.append(base64.b64encode(b).decode("ascii"))
         if j % 20 == 0 or j == len(ids) - 1:
-            print("\r產生 QR %d/%d" % (j + 1, len(ids)), end="", flush=True)
+            print("\rGenerating QR %d/%d" % (j + 1, len(ids)), end="", flush=True)
     print()
     data = {
         "size": size, "k": tr.k, "fps": fps, "scale": scale, "fixedScale": bool(scale),
@@ -861,15 +861,15 @@ def _player_source(path):
             head = f.read(4096)
     except OSError:
         return "?"
-    m = re.search(r"<title>QR 傳送 — (.*?)</title>", head)
+    m = re.search(r"<title>QR (?:Send|傳送) — (.*?)</title>", head)
     return html.unescape(m.group(1)) if m else "?"
 
 
 def list_players():
     paths = find_players()
-    print("暫存資料夾：%s" % tempfile.gettempdir())
+    print("Temp folder: %s" % tempfile.gettempdir())
     if not paths:
-        print("沒有已產生的 HTML 播放頁。")
+        print("No generated HTML players.")
         return
     total = 0
     for p in paths:
@@ -877,14 +877,14 @@ def list_players():
         total += size
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
         print("  %s  %10s bytes  %s  ← %s" % (when, format(size, ","), os.path.basename(p), _player_source(p)))
-    print("共 %d 個，%s bytes。用 --clean-html 刪除。" % (len(paths), format(total, ",")))
-    print("（用 --browser 檔名.html 指定位置產生的檔案不在這裡，需要自行刪除）")
+    print("%d in total, %s bytes. Delete them with --clean-html." % (len(paths), format(total, ",")))
+    print("(Players written with --browser FILE.html are not listed here and must be deleted by hand.)")
 
 
 def clean_players():
     paths = find_players()
     if not paths:
-        print("沒有已產生的 HTML 播放頁，不需要刪除。（暫存資料夾：%s）" % tempfile.gettempdir())
+        print("No generated HTML players to delete. (Temp folder: %s)" % tempfile.gettempdir())
         return
     removed = 0
     for p in paths:
@@ -892,10 +892,10 @@ def clean_players():
         try:
             os.remove(p)
             removed += 1
-            print("已刪除 %s  ← %s" % (p, source))
+            print("Deleted %s  ← %s" % (p, source))
         except OSError as e:
-            print("無法刪除 %s：%s" % (p, e))
-    print("共刪除 %d 個。" % removed)
+            print("Could not delete %s: %s" % (p, e))
+    print("Deleted %d in total." % removed)
 
 
 def tk_problem():
@@ -903,10 +903,10 @@ def tk_problem():
     try:
         import tkinter
     except ImportError:
-        return "這個 Python 沒有 tkinter"
+        return "this Python has no tkinter"
     if sys.platform == "darwin" and tkinter.TkVersion < 8.6:
         # Apple's bundled Tk 8.5 draws blank windows on current macOS.
-        return "這個 Python 使用 macOS 內建、已停止維護的 Tk %s，視窗會是一片空白" % tkinter.TkVersion
+        return "this Python uses the deprecated Tk %s bundled with macOS, which draws blank windows" % tkinter.TkVersion
     return None
 
 
@@ -915,23 +915,23 @@ def tk_problem():
 # ===========================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="把檔案轉成連續播放的 QR code（LT 噴泉碼，純 Python）")
-    ap.add_argument("file", nargs="?", help="要傳送的檔案")
-    ap.add_argument("-v", "--version", type=int, default=20, help="QR 版本 1-40（越大一張越多資料，但越難讀；預設 20）")
-    ap.add_argument("-e", "--ecc", default="M", choices=list("LMQH"), help="糾錯等級（預設 M）")
-    ap.add_argument("-f", "--fps", type=float, default=5, help="每秒張數（預設 5）")
-    ap.add_argument("-s", "--scale", type=int, default=0, help="每個模組幾個像素（預設自動依螢幕大小）")
-    ap.add_argument("--mask", type=int, default=None, choices=range(8), help="固定遮罩（預設自動挑最佳）")
-    ap.add_argument("--no-compress", action="store_true", help="不要先用 zlib 壓縮")
+    ap = argparse.ArgumentParser(description="Turn a file into a looping stream of QR codes (LT fountain code, pure Python)")
+    ap.add_argument("file", nargs="?", help="file to send")
+    ap.add_argument("-v", "--version", type=int, default=20, help="QR version 1-40 (higher holds more data per frame but is harder to read; default 20)")
+    ap.add_argument("-e", "--ecc", default="M", choices=list("LMQH"), help="error correction level (default M)")
+    ap.add_argument("-f", "--fps", type=float, default=5, help="frames per second (default 5)")
+    ap.add_argument("-s", "--scale", type=int, default=0, help="pixels per module (default: auto from screen size)")
+    ap.add_argument("--mask", type=int, default=None, choices=range(8), help="fixed mask pattern (default: pick the best automatically)")
+    ap.add_argument("--no-compress", action="store_true", help="skip zlib compression")
     ap.add_argument("--repair", type=float, default=1.0,
-                    help="瀏覽器 / PNG 模式中，噴泉碼張數為原始塊數的幾倍（預設 1.0；視窗模式會無限產生）")
-    ap.add_argument("--export", metavar="DIR", help="不開視窗，把所有畫面輸出成 PNG 到 DIR")
+                    help="browser / PNG modes: number of fountain-coded frames as a multiple of the block count (default 1.0; the window mode generates them endlessly)")
+    ap.add_argument("--export", metavar="DIR", help="write all frames as PNG files to DIR instead of opening a window")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--browser", nargs="?", const="", metavar="HTML",
-                   help="改用瀏覽器播放：產生 HTML 檔並自動開啟（可指定輸出路徑）")
-    g.add_argument("--tk", action="store_true", help="強制使用 tkinter 視窗（略過 Tk 檢查）")
-    ap.add_argument("--list-html", action="store_true", help="列出暫存資料夾中已產生的 HTML 播放頁")
-    ap.add_argument("--clean-html", action="store_true", help="刪除暫存資料夾中已產生的 HTML 播放頁")
+                   help="play in a web browser: write an HTML player and open it (output path optional)")
+    g.add_argument("--tk", action="store_true", help="force the tkinter window (skip the Tk check)")
+    ap.add_argument("--list-html", action="store_true", help="list generated HTML players in the temp folder")
+    ap.add_argument("--clean-html", action="store_true", help="delete generated HTML players from the temp folder")
     a = ap.parse_args()
     if a.list_html or a.clean_html:
         if a.list_html:
@@ -940,15 +940,15 @@ def main():
             clean_players()
         return
     if not a.file:
-        ap.error("請指定要傳送的檔案")
+        ap.error("no file to send was given")
     if not 1 <= a.version <= 40:
-        ap.error("版本需介於 1 到 40")
+        ap.error("version must be between 1 and 40")
     if a.repair < 0:
-        ap.error("--repair 不能是負數")
+        ap.error("--repair cannot be negative")
 
     tr = Transfer(a.file, a.version, ECL_NAMES.index(a.ecc), not a.no_compress)
-    print("檔案 %s：%d bytes%s，切成 K=%d 塊（每塊 %d bytes），QR v%d-%s"
-          % (tr.name, tr.orig_len, "（壓縮後 %d）" % len(tr.blob) if tr.flags else "",
+    print("File %s: %d bytes%s, split into K=%d blocks (%d bytes each), QR v%d-%s"
+          % (tr.name, tr.orig_len, " (%d compressed)" % len(tr.blob) if tr.flags else "",
              tr.k, tr.chunk, tr.ver, a.ecc))
     print("session %08X  file CRC32 %08X  LT spike=%d" % (tr.session, tr.file_crc, tr.spike))
 
@@ -961,24 +961,24 @@ def main():
         for j, fid in enumerate(ids):
             name = "meta.png" if fid < 0 else "frame_%05d.png" % (fid + 1)
             write_png(os.path.join(a.export, name), tr.qr(fid, a.mask), size, scale)
-            print("\r輸出 %d/%d" % (j + 1, len(ids)), end="", flush=True)
-        print("\n完成：%s（前 %d 張為原始資料，其後為噴泉碼）" % (a.export, tr.k))
+            print("\rWriting %d/%d" % (j + 1, len(ids)), end="", flush=True)
+        print("\nDone: %s (the first %d frames are source blocks, the rest are fountain-coded)" % (a.export, tr.k))
         return
 
     use_browser = a.browser is not None
     if not use_browser and not a.tk:
         why = tk_problem()
         if why:
-            print("注意：%s，改用瀏覽器播放。（想用視窗版請安裝 python.org 的 Python）" % why)
+            print("Note: %s; playing in the browser instead. (For the window, install Python from python.org.)" % why)
             use_browser = True
     if use_browser:
         import webbrowser
         path = a.browser or player_path(tr.session)
         n_data = export_html(tr, path, a.fps, a.scale, a.mask, a.repair)
         path = os.path.abspath(path)
-        print("已產生播放頁（%d 張原始 + %d 張噴泉碼，循環播放）：%s" % (tr.k, n_data - tr.k, path))
+        print("Wrote player (%d source + %d fountain-coded frames, looping): %s" % (tr.k, n_data - tr.k, path))
         if not webbrowser.open("file://" + path):
-            print("無法自動開啟瀏覽器，請手動用瀏覽器開啟上面的檔案。")
+            print("Could not open a browser automatically; open the file above by hand.")
         return
     Player(tr, a.fps, a.scale, a.mask).run()
 
